@@ -390,3 +390,31 @@ Whole-model GPU decode for dense Qwen3 (`src/gpu_cuda/cuda_decoder.*`, `kernels/
 - Used with `--gpu cuda` when the whole model fits in free VRAM (else CPU decode, reason shown in the gpu status line). Opt-in until validated on hardware; `auto` will use it afterwards.
 - Checks so far: attention kernel CPU-emulated against a plain softmax reference (head_dim 64/128/256, contexts 1-300 including warp-boundary tails); PTX assembles for sm_75-sm_120 with no spills. `test_cuda` [4] compares GPU decode against the CPU engine on Qwen3-0.6B (greedy agreement, logit error, KV hand-off both ways) and reports GPU tok/s; it has not yet run on NVIDIA hardware.
 
+
+### 2026-12-03 — Bug fix: Inkling 2 Mini gave garbage for prompts longer than ~5 tokens
+
+**Symptom.** Chat-templated Inkling prompts, and any plain prompt where one expert received 6 or more prompt tokens in a prefill batch, produced garbage ("PhenomenonPeters..."). Example: llama.cpp b12669 continues `The quick brown fox jumps` with ` over the lazy dog.`, ours did not. Earlier llama.cpp parity checks used the 5-token prompt `The capital of France is`, which never put 6 tokens on one expert, so they passed.
+
+**Cause.** The JIT NVFP4 row-lane tile (`GenNvfp4RlTile`) was generated for 1-6 tokens. At 6 tokens, its scratch registers (YMM13/14) are the same registers that hold the FP4 lookup table and the 0x0F mask, so both were overwritten inside the loop. Tiles of 1-5 tokens are correct. The kernel test did run M = 6, 7 and 13, but on a mismatch it printed a message and `continue`d instead of failing.
+
+**Fix.**
+- The tile is now capped at 5 tokens.
+- The test now fails on any mismatch. It was confirmed to fail with the old 6-token cap (`M=6 got=-478.9 ref=80.07`) and to pass with the fix.
+
+**Verification.**
+- Batched prefill now equals token-by-token decode for every chunk size (1-6 and the whole 22-token prompt).
+- A 48-token greedy continuation of a 22-token prompt is byte-identical to llama.cpp b12669.
+- Inkling's own chat format works: the model thinks, answers `4`, and stops at `<|content_model_end_sampling|>`.
+- All 7 suites pass.
+- Only NVFP4 weights (Inkling 2 Mini experts) used this tile. K-quant and PQ2 tiles allocate registers sequentially with a bound check and are unaffected.
+
+**Inkling numbers re-measured with the fix** (`-p 64 -n 32 -r 2`, ours, then llama.cpp `-t 4`, then ours):
+
+| | pp64 | tg32 |
+|---|---|---|
+| ours | 38.98 ± 4.01 / 32.06 ± 1.71 t/s | 7.49 ± 1.01 / 4.72 ± 1.81 t/s |
+| llama.cpp b12669 | 9.99 ± 0.19 t/s | 5.13 ± 0.76 t/s |
+
+Our second run followed llama.cpp, which had taken over the page cache. Our earlier prefill numbers (pp64 ~35 t/s) were measured with the broken 6-token tile, but the fixed kernel is as fast.
+
+Also new: `ramyainfer tokenize -m <model> -p "text"`, which prints token ids like llama-tokenize. Our Inkling tokenization matches llama-tokenize exactly on the prompts above.

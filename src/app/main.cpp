@@ -11,6 +11,7 @@
 #include "models/qwen3.hpp"
 #include "models/qwen35.hpp"
 #include "app/server.hpp"
+#include "tokenizer/tokenizer.hpp"
 #include "win32_io/io_engine.hpp"
 #include "gpu_cuda/cuda_backend.hpp"
 #include "gpu_vk/vk_backend.hpp"
@@ -1311,6 +1312,35 @@ int cmd_bench_hw(int argc, char** argv) {
     return 0;
 }
 
+// Prints the token ids of a text (like llama-tokenize), for checking chat templates and special tokens.
+int cmd_tokenize(int argc, char** argv) {
+    std::string model_path, text;
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        if ((a == "-m" || a == "--model") && i + 1 < argc) model_path = argv[++i];
+        else if ((a == "-p" || a == "--prompt") && i + 1 < argc) text = argv[++i];
+    }
+    if (model_path.empty()) {
+        std::fprintf(stderr, "Usage: ramyainfer tokenize -m <model.packed|gguf> -p \"text\"\n");
+        return 1;
+    }
+    const std::wstring w = utf8_to_wide(model_path);
+    uint64_t hdr = 0;
+    if (w.ends_with(L".packed")) {
+        auto pf = PackedFile::open(w);
+        if (!pf) { std::fprintf(stderr, "Cannot open %s\n", model_path.c_str()); return 1; }
+        hdr = pf->footer.hdr_copy_off;
+    }
+    auto gf = GGUFFile::open(w, hdr);
+    if (!gf) { std::fprintf(stderr, "Cannot read %s: %s\n", model_path.c_str(), gf.error().message.c_str()); return 1; }
+    Tokenizer tok;
+    if (auto r = tok.load_from_gguf(*gf); !r) { std::fprintf(stderr, "Tokenizer: %s\n", r.error().message.c_str()); return 1; }
+    const std::vector<int32_t> ids = tok.encode(text, true);
+    for (int32_t id : ids) std::printf("%6d -> '%s'\n", id, tok.decode_token(id).c_str());
+    std::printf("%zu tokens\n", ids.size());
+    return 0;
+}
+
 } // namespace
 
 int cmd_serve(int argc, char** argv) {
@@ -1363,6 +1393,7 @@ int main(int argc, char** argv) {
     if (cmd == "run") return cmd_run(argc, argv);
     if (cmd == "bench") return cmd_bench(argc, argv);
     if (cmd == "serve") return cmd_serve(argc, argv);
+    if (cmd == "tokenize") return cmd_tokenize(argc, argv);
 
     std::fprintf(stderr, "Unknown command or missing arguments: %s\n", cmd.c_str());
     return 1;

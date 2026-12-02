@@ -673,7 +673,8 @@ bool test_nvfp4_kernels() {
                                 max_diff = (std::max)(max_diff, diff);
                             }
                         }
-                        if (max_diff > 0.0f) continue;
+                        // A mismatch must fail: this line used to `continue`, which hid a broken 6-token tile.
+                        CHECK(max_diff == 0.0f, "NVFP4 kernel mismatch vs reference");
                         if (jk.tier == IsaTier::AVX_VNNI && nth == 1) vnni_ref = y;
                         if (jk.tier == IsaTier::AVX_VNNI && !vnni_ref.empty()) {
                             CHECK(std::memcmp(y.data(), vnni_ref.data(), y.size() * sizeof(float)) == 0,

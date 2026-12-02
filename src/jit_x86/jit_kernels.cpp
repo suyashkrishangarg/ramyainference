@@ -1,4 +1,4 @@
-#include "jit_x86/jit_kernels.hpp"
+﻿#include "jit_x86/jit_kernels.hpp"
 #include "kernels/ref_kernels.hpp"
 
 #include <xbyak.h>
@@ -1975,6 +1975,7 @@ struct GenNvfp4RlTile : Xbyak::CodeGenerator {
         const Ymm r_u12(13);
         const Ymm r_m0f(14);
         const Ymm r_ones(15);
+        // Valid for NT = 1..5 only: YMM13/14 (and YMM15 on AVX2) hold constants.
 
         push(rbx); push(rbp); push(rsi); push(rdi); push(r12); push(r13); push(r14); push(r15);
         sub(rsp, 168);
@@ -2307,7 +2308,9 @@ Result<void> JitKernels::init(JitCodeArena& arena, const CpuFeatures& cpu, IsaTi
         for (uint32_t nt = 1; nt <= pq2_rl_nt_max; ++nt) {
             if (auto r = emit_jit_fn(arena, GenPq2RlTile(use_vnni, static_cast<int>(nt)), pq2_rl_tile[nt]); !r) return r.error();
         }
-        nvfp4_rl_nt_max = 6u;
+        // NT <= 5: NT = 6 would need acc 0-5, dot 6-11, w/x/tmp 12-14, which collides with the constants
+        // kept in YMM13 (u12 LUT) and YMM14 (0x0F mask) - it silently corrupted any expert with >= 6 tokens.
+        nvfp4_rl_nt_max = 5u;
         for (uint32_t nt = 1; nt <= nvfp4_rl_nt_max; ++nt) {
             if (auto r = emit_jit_fn(arena, GenNvfp4RlTile(use_vnni, static_cast<int>(nt)), nvfp4_rl_tile[nt]); !r) return r.error();
         }
