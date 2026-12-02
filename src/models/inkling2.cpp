@@ -1743,9 +1743,13 @@ Result<Inkling2GenStats> Inkling2Model::generate(
     }
     const size_t rem = prompt_tokens.size() - common;
     const double tpp0 = qpc_now_ms(qpf_);
-    if (auto r = eval_tokens(prompt_tokens.data() + common, rem, static_cast<uint32_t>(common), true); !r) return r.error();
+    if (auto r = eval_tokens(prompt_tokens.data() + common, rem, static_cast<uint32_t>(common), true); !r) {
+        reset_kv();
+        return r.error();
+    }
     stats.prefill_ms = qpc_now_ms(qpf_) - tpp0;
     stats.prompt_tokens = prompt_tokens.size();
+    stats.reused_prompt_tokens = common;
     stats.prefill_tps = stats.prefill_ms > 0.0 ? (1000.0 * rem / stats.prefill_ms) : 0.0;
     state_tokens_ = prompt_tokens;
 
@@ -1758,10 +1762,15 @@ Result<Inkling2GenStats> Inkling2Model::generate(
         const int32_t next_tok = static_cast<int32_t>(next_tok_u);
         if (next_tok == tokenizer_.eos_id()) break;
         ++stats.generated_tokens;
-        state_tokens_.push_back(next_tok);
         if (on_token) on_token(next_tok);
         if (stop_requested_ || step + 1 == max_new_tokens) break;
-        if (auto r = eval_tokens(&next_tok, 1, cur_pos++, true); !r) return r.error();
+        if (auto r = eval_tokens(&next_tok, 1, cur_pos++, true); !r) {
+            reset_kv();
+            return r.error();
+        }
+        // Only tokens whose effects are in the KV cache / conv state: a reply cut off by max tokens or
+        // request_stop() leaves its last token unevaluated, and the next prompt must recompute it.
+        state_tokens_.push_back(next_tok);
     }
     stats.decode_ms = qpc_now_ms(qpf_) - tdc0;
     if (stats.generated_tokens > 0 && stats.decode_ms > 0.0) {

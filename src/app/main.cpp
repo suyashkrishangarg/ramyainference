@@ -10,6 +10,8 @@
 #include "models/inkling2.hpp"
 #include "models/qwen3.hpp"
 #include "models/qwen35.hpp"
+#include "app/chat_cli.hpp"
+#include "app/model_store.hpp"
 #include "app/server.hpp"
 #include "tokenizer/tokenizer.hpp"
 #include "win32_io/io_engine.hpp"
@@ -1343,44 +1345,39 @@ int cmd_tokenize(int argc, char** argv) {
 
 } // namespace
 
-int cmd_serve(int argc, char** argv) {
-    ServeOptions o;
-    std::string model_path;
-    for (int i = 2; i < argc; ++i) {
-        std::string a = argv[i];
-        if ((a == "-m" || a == "--model") && i + 1 < argc) model_path = argv[++i];
-        else if (a == "--host" && i + 1 < argc) o.host = argv[++i];
-        else if (a == "--port" && i + 1 < argc) o.port = static_cast<uint16_t>(std::atoi(argv[++i]));
-        else if (a == "--ctx" && i + 1 < argc) o.max_context = static_cast<uint32_t>(std::atoi(argv[++i]));
-        else if ((a == "-t" || a == "--threads") && i + 1 < argc) o.threads = static_cast<uint32_t>(std::atoi(argv[++i]));
-        else if (a == "--isa" && i + 1 < argc) o.max_isa = parse_isa_flag(argv[++i]);
-        else if (a == "--mem-mode" && i + 1 < argc) o.mem_mode = parse_mem_mode_flag(argv[++i]);
-        else if (a == "--speculate") o.speculate = true;
-        else if (a == "--alias" && i + 1 < argc) o.model_id = argv[++i];
-    }
-    if (model_path.empty()) {
-        std::fprintf(stderr, "Usage: ramyainfer serve -m <model.packed|gguf> [--host 127.0.0.1] [--port 8080] [--ctx 4096] [-t threads] [--speculate] [--alias name]\n");
-        return 1;
-    }
-    o.model_path = utf8_to_wide(model_path);
-    if (o.model_id == "ramyainfer") {
-        const size_t slash = model_path.find_last_of("/\\");
-        o.model_id = (slash == std::string::npos) ? model_path : model_path.substr(slash + 1);
-    }
-    return run_server(o);
+void print_usage() {
+    std::printf(
+        "ramyainfer - run AI language models on your own computer\n"
+        "\n"
+        "Everyday commands:\n"
+        "  ramyainfer pull                  list models you can download\n"
+        "  ramyainfer pull <name>           download one (example: ramyainfer pull qwen3.5-4b)\n"
+        "  ramyainfer chat                  chat in this window\n"
+        "  ramyainfer web                   chat in your web browser\n"
+        "  ramyainfer serve                 OpenAI-compatible server for other apps (http://127.0.0.1:8080/v1)\n"
+        "  (add --help after any of these for options, e.g. ramyainfer chat --help)\n"
+        "\n"
+        "Tools:\n"
+        "  run -m <model> [-p prompt] [-n max_tok] [-t threads] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--gpu auto|cuda|vk|off] [--speculate] [--no-mtp] [--profile]\n"
+        "  bench -m <model> [-p 512] [-n 128] [-r 3] [-d 0] [-t 0] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--gpu auto|cuda|vk|off] [--mtp] [--profile]\n"
+        "  tokenize -m <model> -p <text>\n"
+        "  pack [--inplace] <model.gguf> [out.packed]   |   unpack <model.packed> <out.gguf>\n"
+        "  inspect <model>   |   probe   |   bench-hw   |   bench-io <large_file>\n");
 }
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::printf("ramyainfer (winfer Slice 4) commands:\n"
-                    "  probe\n"
-                    "  inspect <model.gguf|model.safetensors|model.packed>\n"
-                    "  pack [--inplace] <model.gguf> [out.packed]\n"
-                    "  unpack <model.packed> <out.gguf>\n"
-                    "  bench-io <large_file>\n"
-                    "  bench-hw\n"
-                    "  run -m <model> [-p prompt] [-n max_tok] [-t threads] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--gpu auto|cuda|vk|off] [--speculate] [--no-mtp] [--profile]\n"
-                    "  bench -m <model> [-p 512] [-n 128] [-r 3] [-d 0] [-t 0] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--gpu auto|cuda|vk|off] [--mtp] [--profile]\n");
+        if (launched_from_explorer()) {
+            // Double-clicked: go straight to a chat (offering to download a model first if there is none).
+            ChatOptions co;
+            co.offer_download = true;
+            const int rc = run_chat(co);
+            std::printf("\nPress Enter to close this window.");
+            std::fflush(stdout);
+            std::getchar();
+            return rc;
+        }
+        print_usage();
         return 0;
     }
     std::string cmd = argv[1];
@@ -1392,7 +1389,11 @@ int main(int argc, char** argv) {
     if (cmd == "bench-hw") return cmd_bench_hw(argc, argv);
     if (cmd == "run") return cmd_run(argc, argv);
     if (cmd == "bench") return cmd_bench(argc, argv);
-    if (cmd == "serve") return cmd_serve(argc, argv);
+    if (cmd == "serve" || cmd == "server") return cmd_serve(argc, argv, false);
+    if (cmd == "web") return cmd_serve(argc, argv, true);
+    if (cmd == "chat") return cmd_chat(argc, argv);
+    if (cmd == "pull" || cmd == "download") return cmd_pull(argc, argv);
+    if (cmd == "help" || cmd == "-h" || cmd == "--help") { print_usage(); return 0; }
     if (cmd == "tokenize") return cmd_tokenize(argc, argv);
 
     std::fprintf(stderr, "Unknown command or missing arguments: %s\n", cmd.c_str());

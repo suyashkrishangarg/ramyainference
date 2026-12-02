@@ -110,6 +110,7 @@ struct Inkling2GenStats {
     double prefill_tps = 0.0;
     double decode_ms = 0.0;
     double decode_tps = 0.0;
+    size_t reused_prompt_tokens = 0; // prompt prefix already in the KV cache
 };
 
 struct InkTensorRef {

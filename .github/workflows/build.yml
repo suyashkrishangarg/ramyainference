@@ -1,0 +1,158 @@
+# Builds ramyainfer for Windows and Linux on every push, runs the tests that need no large models plus a real
+# chat/server check with Qwen3-0.6B, and packages ready-to-run downloads.
+# Pushing a tag like v0.1.0 also publishes those downloads as a GitHub Release.
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  SMOKE_MODEL_URL: https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q8_0.gguf
+  SMOKE_MODEL: Qwen3-0.6B-Q8_0.gguf
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Build (static C runtime, so no Visual C++ redistributable is needed)
+        shell: cmd
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded || exit /b 1
+          cmake --build build || exit /b 1
+      - name: CPU and help
+        shell: cmd
+        run: |
+          build\ramyainfer.exe probe
+          build\ramyainfer.exe
+          build\ramyainfer.exe pull
+      - name: Kernel tests (no models needed)
+        shell: cmd
+        run: |
+          build\test_slice3_kernels.exe || exit /b 1
+          build\test_inkling2.exe || exit /b 1
+      - uses: actions/cache@v4
+        with:
+          path: models
+          key: smoke-model-${{ env.SMOKE_MODEL }}
+      - name: Download the smallest model
+        shell: bash
+        run: |
+          mkdir -p models
+          [ -f "models/$SMOKE_MODEL" ] || curl -L --fail --retry 5 -o "models/$SMOKE_MODEL" "$SMOKE_MODEL_URL"
+          [ -f "models/${SMOKE_MODEL%.gguf}.packed" ] || ./build/ramyainfer.exe pack "models/$SMOKE_MODEL"
+      - name: Model tests
+        shell: cmd
+        run: |
+          build\test_slice2_kernels.exe || exit /b 1
+          build\test_slice2.exe || exit /b 1
+      - name: Chat and server smoke test
+        shell: bash
+        run: |
+          printf 'What is the capital of France? Answer in one word.\nAnd of Germany?\n/exit\n' | ./build/ramyainfer.exe chat -m "models/$SMOKE_MODEL" --temp 0 --no-color | tee chat.txt
+          grep -q Paris chat.txt && grep -q Berlin chat.txt
+          ./build/ramyainfer.exe serve -m "models/$SMOKE_MODEL" --port 8099 &
+          for i in $(seq 1 60); do curl -s localhost:8099/health && break; sleep 1; done
+          curl -s localhost:8099/v1/chat/completions -H 'Content-Type: application/json' \
+            -d '{"messages":[{"role":"user","content":"What is the capital of France? Answer in one word."}],"temperature":0,"reasoning_effort":"none","max_tokens":10}' | tee reply.json
+          grep -q 'Paris' reply.json
+          curl -s -o page.html localhost:8099/ && grep -q '<title>' page.html
+          taskkill //F //IM ramyainfer.exe || true
+      - name: Package
+        shell: bash
+        run: |
+          mkdir -p dist/ramyainfer
+          cp build/ramyainfer.exe dist/ramyainfer/
+          cp packaging/README-FIRST.txt THIRD_PARTY_NOTICES.md dist/ramyainfer/
+          cd dist && 7z a -tzip ramyainfer-windows-x64.zip ramyainfer > /dev/null
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ramyainfer-windows-x64
+          path: dist/ramyainfer-windows-x64.zip
+
+  linux:
+    runs-on: ubuntu-22.04 # oldest common glibc (2.35, same as Colab) so the binary runs almost everywhere
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install compiler
+        run: sudo apt-get update && sudo apt-get install -y g++-12 ninja-build
+      - name: Build
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=gcc-12 -DCMAKE_CXX_COMPILER=g++-12 \
+                -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc"
+          cmake --build build
+      - name: CPU and help
+        run: |
+          ./build/ramyainfer probe
+          ./build/ramyainfer pull
+      - name: Kernel tests (no models needed)
+        run: |
+          ./build/test_slice3_kernels
+          ./build/test_inkling2
+      - uses: actions/cache@v4
+        with:
+          path: models
+          key: smoke-model-${{ env.SMOKE_MODEL }}
+      - name: Download the smallest model
+        run: |
+          mkdir -p models
+          [ -f "models/$SMOKE_MODEL" ] || curl -L --fail --retry 5 -o "models/$SMOKE_MODEL" "$SMOKE_MODEL_URL"
+          [ -f "models/${SMOKE_MODEL%.gguf}.packed" ] || ./build/ramyainfer pack "models/$SMOKE_MODEL"
+      - name: Model tests
+        run: |
+          ./build/test_slice2_kernels
+          ./build/test_slice2
+      - name: Chat and server smoke test
+        run: |
+          printf 'What is the capital of France? Answer in one word.\nAnd of Germany?\n/exit\n' | ./build/ramyainfer chat -m "models/$SMOKE_MODEL" --temp 0 --no-color | tee chat.txt
+          grep -q Paris chat.txt && grep -q Berlin chat.txt
+          ./build/ramyainfer serve -m "models/$SMOKE_MODEL" --port 8099 &
+          for i in $(seq 1 60); do curl -s localhost:8099/health && break; sleep 1; done
+          curl -s localhost:8099/v1/chat/completions -H 'Content-Type: application/json' \
+            -d '{"messages":[{"role":"user","content":"What is the capital of France? Answer in one word."}],"temperature":0,"reasoning_effort":"none","max_tokens":10}' | tee reply.json
+          grep -q 'Paris' reply.json
+          curl -s -o page.html localhost:8099/ && grep -q '<title>' page.html
+          kill %1 || true
+      - name: Package
+        run: |
+          mkdir -p dist/ramyainfer
+          cp build/ramyainfer packaging/README-FIRST.txt THIRD_PARTY_NOTICES.md dist/ramyainfer/
+          tar -C dist -czf dist/ramyainfer-linux-x64.tar.gz ramyainfer
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ramyainfer-linux-x64
+          path: dist/ramyainfer-linux-x64.tar.gz
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/ramyainfer-windows-x64.zip
+            dist/ramyainfer-linux-x64.tar.gz
+          body: |
+            Ready-to-run downloads. No installer and nothing else to install.
+
+            - **Windows** (10 or 11, 64-bit): download `ramyainfer-windows-x64.zip`, right-click it, choose **Extract All**, open the folder and double-click `ramyainfer.exe`.
+            - **Linux** (x86-64): download `ramyainfer-linux-x64.tar.gz`, then `tar xzf ramyainfer-linux-x64.tar.gz && cd ramyainfer && ./ramyainfer chat`.
+
+            Step-by-step instructions: see GUIDE.md in the repository.

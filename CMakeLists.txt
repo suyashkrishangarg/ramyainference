@@ -85,10 +85,20 @@ else()
     target_link_libraries(winfer_core PUBLIC xxhash Threads::Threads ${CMAKE_DL_LIBS})
 endif()
 
-add_executable(ramyainfer src/app/main.cpp src/app/server.cpp)
+# The chat web page is embedded in the executable: src/app/webui/index.html -> webui_html.inc (byte array).
+set(WEBUI_SRC ${CMAKE_SOURCE_DIR}/src/app/webui/index.html)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${WEBUI_SRC})
+file(READ ${WEBUI_SRC} WEBUI_HEX HEX)
+string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," WEBUI_BYTES "${WEBUI_HEX}")
+file(WRITE ${CMAKE_BINARY_DIR}/generated/webui_html.inc
+     "static const unsigned char kWebUiHtml[] = {${WEBUI_BYTES}0x00};
+")
+
+add_executable(ramyainfer src/app/main.cpp src/app/server.cpp src/app/engine.cpp src/app/chat_cli.cpp src/app/model_store.cpp)
+target_include_directories(ramyainfer PRIVATE ${CMAKE_BINARY_DIR}/generated)
 target_link_libraries(ramyainfer PRIVATE winfer_core)
 if(WIN32)
-    target_link_libraries(ramyainfer PRIVATE ws2_32)
+    target_link_libraries(ramyainfer PRIVATE ws2_32 shell32)
 endif()
 
 add_executable(test_slice1 tests/test_slice1.cpp)

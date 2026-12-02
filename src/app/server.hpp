@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gpu_vk/vk_backend.hpp"
 #include "jit_x86/cpu_probe.hpp"
 #include "models/qwen35.hpp"
 
@@ -16,11 +17,17 @@ struct ServeOptions {
     uint32_t      max_context = 4096;
     uint32_t      threads = 0;
     bool          speculate = false;
+    bool          open_browser = false;
     IsaTier       max_isa = IsaTier::AVX10_2;
     Qwen35MemMode mem_mode = Qwen35MemMode::Auto;
+    vk::GpuMode   gpu_mode = vk::GpuMode::Auto;
 };
 
-// Runs the OpenAI-compatible HTTP server until the process is killed. Returns non-zero on startup failure.
+// Runs the OpenAI-compatible HTTP server (and chat web page) until the process is killed.
+// Returns non-zero on startup failure.
 int run_server(const ServeOptions& opt);
+
+// `serve` (web = false) and `web` (web = true: also opens the browser) command lines.
+int cmd_serve(int argc, char** argv, bool web);
 
 } // namespace winfer
