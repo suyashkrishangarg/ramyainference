@@ -1,200 +1,319 @@
-# ramyainference (`winfer`) — User & Developer Guide
+# ramyainfer guide
 
-This guide walks through building, testing, packing models, running inference, benchmarking hardware limits, and choosing the right runtime options on **Windows 10/11 x64**.
-
----
-
-## 1. System Requirements
-
-- **OS:** Windows 11 x64 (recommended for native kernel `IoRing` unbuffered async I/O) or Windows 10 x64 (automatic overlapped Win32 fallback).
-- **CPU:** Any x86-64 processor with `AVX2 + FMA + F16C` (Intel 4th Gen+ / AMD Ryzen 1000+). Hybrid `AVX-VNNI` CPUs (Intel 12th Gen+) unlock `vpdpbusd` JIT kernels automatically.
-- **RAM:** At least `8 GiB` system RAM (`MemoryGovernor` dynamically probes free physical memory `B_ram` and reserves desktop headroom `H_ram`).
-- **Build Tools:** Visual Studio 2022 or VS 2022 Build Tools (`MSVC` x64), `CMake >= 3.24`, and `Ninja`.
+**Part 1** is for everyone, even if you have never used a terminal: get the program, get a model, chat.
+**Part 2** is the technical reference: building from source, every command and option, the server API, tests.
 
 ---
 
-## 2. Building from Source
+# Part 1 — Chat with an AI on your own computer
 
-Dependencies (`third_party/xbyak` and `third_party/xxhash`) are bundled directly in the repository.
+## What you need
+
+- A Windows 10 or 11 computer, or a Linux computer (64-bit Intel or AMD processor from about 2015 or newer).
+- At least 4 GB of memory (RAM). 8 GB or more is better.
+- About 1–3 GB of free disk space for a small model.
+- The internet, only once, to download the model. After that everything works offline: what you type never leaves your computer.
+
+**How much memory does my computer have?** On Windows press the **Windows key**, type `about`, open **About your PC** and look at **Installed RAM**.
+
+## Step 1 — Get the program
+
+1. Open **https://github.com/suyashkrishangarg/ramyainference/releases** in your web browser.
+2. Under the newest version, click **ramyainfer-windows-x64.zip** (on Linux: **ramyainfer-linux-x64.tar.gz**). It downloads.
+3. Open your **Downloads** folder. **Right-click** the zip file, choose **Extract All…**, then click **Extract**.
+   A folder called `ramyainfer` opens. Inside is **ramyainfer.exe**.
+
+> No file on the Releases page yet? The program has to be built once from the source code. Follow
+> [Build it yourself](#build-it-yourself-windows) in Part 2, or ask someone who has built it to send you the
+> `ramyainfer.exe` file.
+
+## Step 2 — Start it and download a model
+
+1. **Double-click `ramyainfer.exe`.** A black window opens.
+   - If a blue box says **"Windows protected your PC"**: click **More info**, then **Run anyway**. This appears because
+     the program is new and not signed by a company. It does not mean something is wrong.
+2. The black window says there is no model yet and asks if it should download one. A **model** is the AI's "brain":
+   one big file you download once.
+   Type the letter **y** and press **Enter**.
+3. Wait for the download to finish (a progress bar shows how far it is; a few minutes on a normal connection).
+   If the internet drops, just start `ramyainfer.exe` again: the download continues where it stopped.
+
+## Step 3 — Chat
+
+When you see `>` you can type. Write a question, for example `How do plants make food?`, and press **Enter**.
+The answer appears word by word. Then type your next message.
+
+- Grey text = the model's thinking (only if you turned thinking on, see below).
+- To **stop** a long answer: press **Ctrl** and **C** together.
+- To **start a new conversation**: type `/reset` and press Enter.
+- To **quit**: type `/exit` and press Enter, or close the window.
+
+## Chat in your web browser instead (nicer)
+
+1. Open the `ramyainfer` folder (the one with `ramyainfer.exe`).
+2. Click in the **address bar** at the top of the folder window (where it shows the folder's name), type `cmd` and press
+   **Enter**. A black window opens in that folder.
+3. Type this and press **Enter**:
+   ```
+   ramyainfer web
+   ```
+4. Your web browser opens a chat page. Type in the box at the bottom and press **Enter**.
+   - **New chat** (left side) starts a fresh conversation. Old chats stay in the list.
+   - **Stop** ends an answer early.
+   - **Think first** makes the model reason before answering: slower, often better for maths and tricky questions.
+   - **Settings**: instructions for the assistant (for example "Answer in simple words"), creativity, longest answer.
+5. Keep the black window open while you chat. When you are done, close the browser tab and the black window.
+
+The page is only reachable from your own computer.
+
+## Choosing a model
+
+Bigger models are smarter but slower and need more memory. In the black window type:
+
+```
+ramyainfer pull
+```
+
+It lists the models that work with this program and tells you which ones fit your computer. Download one by name:
+
+```
+ramyainfer pull qwen3.5-4b
+```
+
+| Your computer's memory | Good choice | Download |
+|---|---|---|
+| 4 GB | `qwen3-0.6b` (fast, simple answers) | 0.6 GB |
+| 8 GB | `qwen3.5-4b` (good everyday assistant) | 2.7 GB |
+| 16 GB or more | `qwen3-8b`, or the big `qwen3-30b-a3b` / `inkling-2-mini` / `qwen3.6-35b-a3b` (slower, smartest) | 5–22 GB |
+
+If you have more than one model, `ramyainfer chat` and `ramyainfer web` show a numbered list. Type the number and press
+Enter. To pick one directly: `ramyainfer chat -m models\Qwen3.5-4B-Q4_K_M.gguf`.
+
+## Useful extras
+
+| Type this | What it does |
+|---|---|
+| `ramyainfer chat` | chat in the black window |
+| `ramyainfer web` | chat in the browser |
+| `ramyainfer chat --think low` | the model thinks before answering (`off`, `low`, `medium`, `high`) |
+| `ramyainfer chat --system "Answer like a pirate."` | give the assistant standing instructions |
+| `/think low` (while chatting) | turn thinking on; `/think off` turns it off |
+| `ramyainfer serve` | a server that other apps can talk to, see [Part 2](#openai-compatible-server-serve) |
+
+## If something goes wrong
+
+| What you see | What to do |
+|---|---|
+| The window opens and closes at once | Open a black window in the folder (Step "Chat in your web browser", points 1–2) and type `ramyainfer chat` to see the message. |
+| "Windows protected your PC" | Click **More info**, then **Run anyway**. |
+| "No model found yet" | Type `ramyainfer pull qwen3-0.6b`, then `ramyainfer chat`. |
+| The download stopped | Run the same `pull` command again: it continues. |
+| "too big for this computer" | Pick a smaller model from `ramyainfer pull`. |
+| Answers are very slow | Use a smaller model. Plug in a laptop's charger (on battery it runs slower). Close other big programs. |
+| "Cannot listen on 127.0.0.1:8080" | The web chat is already open in another black window. Use that one, or type `ramyainfer web --port 8081`. |
+| The answer is cut off | Type `continue`, or start with a larger limit: `ramyainfer chat -n 4096`. |
+| Wrong or silly answers | Small models make mistakes (the tiny `qwen3-0.6b` even gets some sums wrong). Try a bigger model or `--think low`. |
+
+---
+
+# Part 2 — Technical reference
+
+## Supported models and formats
+
+- **Architectures:** `qwen3` (dense Qwen3), `qwen35` (Qwen3.5 Gated DeltaNet hybrids, incl. Ternary Bonsai with Prism
+  Hadamard and MTP), `qwen3moe` (Qwen3 MoE), `qwen35moe` (Qwen3.5/3.6 hybrid DeltaNet + MoE, e.g. Qwen3.6-35B-A3B),
+  `inkling2`, `inkling2_loop` (Inkling 2 Mini).
+- **Weight formats:** `Q8_0`, `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K`, `NVFP4`, `PQ2_0`, `PTQ1_0`, `F32`/`BF16`. Not yet:
+  `IQ*`, `Q2_K`, `Q3_K`.
+- **CPU:** x86-64 with AVX2 + FMA + F16C. AVX-VNNI (Intel 12th gen and newer) is used automatically.
+- **OS:** Windows 11 (native `IoRing` I/O), Windows 10 (overlapped I/O fallback), Linux x86-64.
+
+## Build it yourself (Windows)
+
+1. Install **Visual Studio 2022 Build Tools** (free): https://visualstudio.microsoft.com/downloads/ → *Tools for Visual
+   Studio* → *Build Tools for Visual Studio 2022*. In the installer tick **Desktop development with C++** and install.
+   This includes CMake and Ninja.
+2. Install **Git**: https://git-scm.com/download/win (all defaults are fine).
+3. Open **PowerShell** (Windows key, type `powershell`, Enter) and run:
 
 ```powershell
-# Clone the repo
 git clone https://github.com/suyashkrishangarg/ramyainference.git
 cd ramyainference
-
-# Initialize MSVC x64 environment, configure Ninja Release build, and compile
 cmd /c "call `"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat`" && cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build"
+.\build\ramyainfer.exe chat
 ```
 
-If you use **Visual Studio 2022 Community**, replace `BuildTools` in the `vcvars64.bat` path with `Community`.
+If you installed Visual Studio Community instead of the Build Tools, replace `BuildTools` with `Community` in that
+path. Add `-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded` to the first `cmake` to get an `.exe` that runs on computers
+without the Visual C++ runtime installed (this is how the release downloads are built).
 
-Built binaries placed in `build/`:
-- `ramyainfer.exe` — Main CLI executable (`probe`, `inspect`, `pack`, `unpack`, `bench-io`, `bench-hw`, `run`, `bench`, `serve`)
-- `test_slice1.exe` — Core systems & crash-safety verification suite (expects `models\Qwen3-0.6B-Q8_0.gguf` for Gates 5–6)
-- `test_slice2_kernels.exe` — Tokenizer, JIT math (`AVX-VNNI` & non-VNNI `AVX2`), attention, and norm verification suite
-- `test_slice2.exe` — End-to-end 28-layer Qwen3 parity, batch invariance, and lossless speculation suite
-- `test_slice3_kernels.exe` — `PQ2_0`/`Q4_0`/K-quant/`NVFP4` bit-exact JIT parity, FWHT Hadamard, & Inkling2 tokenizer suite
-- `test_slice3.exe` — Synthetic + (`--real`) end-to-end Qwen3.5, Bonsai 27B (`PQ2_0`/`PTQ1_0`), MoE & prefix reuse suites
-- `test_inkling2.exe` — End-to-end `inkling2_loop` (SWA/Full/ShortConv/loop×3/NVFP4/Q5_K/Q8_0 MoE) suite
-- `test_slice4.exe` — Zero-SDK Vulkan GPU SPIR-V (`F32` + `Q8_0 P_ROWPANEL8` + chunked + benchmark) suite
+Dependencies (`third_party/xbyak`, `third_party/xxhash`) are included in the repository.
 
----
+## Build it yourself (Linux)
 
-## 3. Verifying Your Machine First
+GCC 12+ or Clang 15+, CMake 3.24+, Ninja:
 
-Run `probe` and `bench-hw` to inspect what `ramyainfer` sees on your PC:
-
-```powershell
-.\build\ramyainfer.exe probe
-.\build\ramyainfer.exe bench-hw
+```bash
+git clone https://github.com/suyashkrishangarg/ramyainference.git && cd ramyainference
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build
+./build/ramyainfer pull qwen3-0.6b && ./build/ramyainfer chat
 ```
 
-- **`probe`** prints your CPU ISA tier, P-core / E-core count, usable RAM budget (`B_ram`), DXGI GPU VRAM (`B_vram`), Windows Large Pages privilege status, and `IoRing` capability.
-- **`bench-hw`** measures real hardware ceilings on your computer: barrier wakeup latency, raw multi-core DRAM read bandwidth (GB/s), `Q8_0` GEMV streaming rate, `4P` vs `4P+4E` dynamic burst scaling, and prefill GEMM `GOP/s`.
+On Google Colab, `notebooks/colab_ramyainference.ipynb` builds this engine and llama.cpp, downloads every supported
+model, runs all tests and benchmarks both engines on CPU and GPU in one **Run all**.
 
-You can also benchmark raw unbuffered `IoRing` NVMe read throughput against any large file (`>= 256 MiB`):
+Built programs in `build/`:
+- `ramyainfer` — the program (all commands below)
+- `test_slice1`, `test_slice2_kernels`, `test_slice2`, `test_slice3_kernels`, `test_slice3`, `test_inkling2`,
+  `test_slice4`, `test_cuda` — verification suites (see [Tests](#running-the-verification-suites))
 
-```powershell
-.\build\ramyainfer.exe bench-io C:\path\to\large_model.gguf
-```
+## Commands
 
----
+| Command | What it does |
+|---|---|
+| `chat [-m model]` | interactive chat in the terminal |
+| `web [-m model]` | server + opens the chat page in the browser |
+| `serve [-m model]` | OpenAI-compatible HTTP server (and the chat page at `/`) |
+| `pull [name]` | list / download tested models into `./models` (resumable; uses `curl` or `wget`) |
+| `run -m model -p "text"` | complete a raw prompt (no chat template) and print speed |
+| `bench -m model` | llama-bench-style prefill/decode benchmark |
+| `tokenize -m model -p "text"` | print token ids (like `llama-tokenize`) |
+| `pack`, `unpack`, `inspect` | convert GGUF ↔ `.packed`, show file contents |
+| `probe`, `bench-hw`, `bench-io file` | show what the program sees on this computer; measure memory and disk speed |
 
-## 4. Preparing Models (`.gguf` → `.packed`)
+Without `-m`, `chat`, `web` and `serve` look for models in `./models`, `<program folder>/models`, the current folder and
+the program folder (a `.packed` file is preferred over the `.gguf` with the same name). One model is used directly;
+several give a numbered list.
 
-**Supported architectures:** `qwen3` (dense Qwen3), `qwen35` (Qwen3.5 Gated DeltaNet hybrids, incl. Ternary Bonsai with Prism Hadamard and MTP), `qwen3moe` (Qwen3 MoE), `qwen35moe` (Qwen3.5/3.6 hybrid DeltaNet+MoE, e.g. `Qwen3.6-35B-A3B`), `inkling2`, `inkling2_loop` (`Inkling-2-Mini`).
-**Supported weight formats:** `Q8_0`, `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K`, `NVFP4`, `PQ2_0`, `PTQ1_0`, `F32`/`BF16`. Other formats (e.g. `IQ*`, `Q2_K`, `Q3_K`) are not supported yet.
+### `chat` options
 
-> `.packed` files must be created with the sidecar `pack` (not `--inplace`) for `PTQ1_0`, K-quant and mixture-of-experts models, because their panels are re-laid-out losslessly at a slightly different size. `unpack` always restores the original GGUF byte for byte.
+| Option | Default | Meaning |
+|---|---|---|
+| `-m <file>` | ask | model (`.gguf` or `.packed`) |
+| `--think off\|low\|medium\|high` | `off` | let the model reason first. Qwen: any level = thinking on; Inkling: effort 0.2 / 0.7 / 0.9 |
+| `--system "<text>"` | none | standing instructions |
+| `--temp`, `--top-p`, `--top-k`, `--min-p` | 0.7, 0.8, 20, 0 | sampling (`--temp 0` = always the most likely word) |
+| `--seed <n>` | random per reply | fixed seed for repeatable sampling |
+| `-n <tokens>` | 2048 | longest reply |
+| `--ctx <tokens>` | 4096 | conversation memory; older turns are dropped when it is full |
+| `-t <threads>`, `--gpu auto\|cuda\|vk\|off`, `--speculate` | auto | same as `run` |
+| `--stats` / `--no-color` | stats on, color on | speed line after each reply / plain output |
 
-### Inspect a GGUF, Safetensors, or `.packed` file
-```powershell
-.\build\ramyainfer.exe inspect models\Qwen3-0.6B-Q8_0.gguf
-```
+In-chat commands: `/think <level>`, `/system <text>`, `/reset`, `/stats`, `/exit`. A line ending in `\` continues on
+the next line. **Ctrl+C** stops the current reply (the conversation continues); at the prompt it quits.
 
-### Pack into SoA `.packed` (`P_ROWPANEL8`)
-`P_ROWPANEL8` repacks 8 rows together in Structure-of-Arrays layout so CPU SIMD kernels stream contiguous cachelines with zero gather overhead:
+The conversation is kept as the exact token history, so each new turn only processes the new tokens (the reply speed
+line shows how many prompt tokens were new).
 
-```powershell
-# Option A: Create a sibling .packed file (keeps original .gguf untouched)
-.\build\ramyainfer.exe pack models\Qwen3-0.6B-Q8_0.gguf
-
-# Option B: Pack in place on tight disk space (crash-safe journal + rollback)
-.\build\ramyainfer.exe pack --inplace models\Qwen3-0.6B-Q8_0.gguf
-
-# Unpack back to an exact byte-identical GGUF (verified by embedded SHA-256)
-.\build\ramyainfer.exe unpack models\Qwen3-0.6B-Q8_0.packed restored.gguf
-```
-
-> **Format note (2026-12-01):** PQ2_0 (Ternary Bonsai) panels now use the bit-plane layout `P_ROWPANEL8_PQ2PL`. A Bonsai `.packed` created before that is rejected at load; delete it and run `pack` again (≈1 minute for the 27B).
-
-> **Note:** If you pass a `.gguf` straight to `run` or `bench`, `ramyainfer` will automatically generate the sibling `.packed` file once and reuse it on every subsequent launch.
-
----
-
-## 5. Running Inference (`run`)
+### `run` options
 
 ```powershell
 .\build\ramyainfer.exe run -m models\Qwen3-0.6B-Q8_0.packed [options]
 ```
 
-### CLI Options for `run`
-
 | Flag | Default | Description |
 | :--- | :--- | :--- |
-| `-m`, `--model <path>` | *(required)* | Path to `.packed` or `.gguf` model |
-| `-p`, `--prompt <text>` | `"Hello"` | Prompt string to evaluate (UTF-8) |
-| `-n`, `--n-predict <N>` | `128` | Maximum tokens to generate |
-| `-t`, `--threads <N>` | `0` | `0` = auto hybrid P-core + standby E-core dynamic stealing *(recommended)*; `N > 0` = fixed worker count |
-| `--ctx <N>` | `4096` | KV cache context capacity (capped at model max) |
-| `--isa <tier>` | `auto` | Force JIT ISA tier: `auto`, `avx_vnni`, `avx2`, or `scalar` |
-| `--speculate` | off | Enable lossless `SuffixDecoding` multi-token verification |
-| `--temp <T>` | `0` | Sampling temperature (`0` = greedy). `qwen35` models |
-| `--top-k <K>` / `--top-p <P>` / `--min-p <M>` | `40` / `0.95` / `0.05` | Candidate truncation when `--temp > 0` |
-| `--seed <S>` | `0` | Sampling seed. The draw for each position depends only on `(seed, position)`, so `--speculate` output is identical to non-speculative output even when sampling |
-| `--mem-mode <m>` | `auto` | `qwen35`: `ram`, `hybrid` (pin prefix, map the rest) or `stream` (IoRing double-buffered) |
-| `--gpu <mode>` | `auto` | Vulkan compute prefill policy: `auto` (offload dGPUs; benchmark UMA vs CPU), `vk` (force Vulkan), `off` (pure CPU) |
-| `--moe-cache-mb <N>` / `--moe-cache-slots <N>` | `0` (Auto) | Override dual-class `MoEExpertCache` budget (MiB) or exact slot count |
-| `--no-moe-spec` | prefetch on | Disable async `IoRing` next-layer expert prefetch |
-| `--generic` | off | Force generic `Qwen35Model` engine for dense `Q8_0` `qwen3` models |
-| `--no-mtp` / `--mtp-steps <N>` | MTP on, `3` | `qwen35` models with a NextN head: disable MTP drafting or change draft depth |
-| `--profile` | off | Print per-stage latency breakdown (`qkv`, `attn`, `o`, `ffn`, `lmhead`, MoE hit stats) to `stderr` |
-
-### Example: Lossless Speculative Acceleration
-When editing code, transforming JSON/tables, or summarizing provided text, turn on `--speculate`. Output tokens are guaranteed **bit-identical** to running without `--speculate`:
-
-```powershell
-.\build\ramyainfer.exe run -m models\Qwen3-0.6B-Q8_0.packed -n 128 --speculate -p "<|im_start|>user`nRefactor struct Foo keeping field names unchanged...<|im_end|>`n<|im_start|>assistant`n"
-```
-
----
-
-## 6. Benchmarking (`bench`)
-
-Measure exact model load, prefill (`pp`), and decode (`tg`) speed:
-
-```powershell
-.\build\ramyainfer.exe bench -m models\Qwen3-0.6B-Q8_0.packed -p 512 -n 128 -r 3 -t 0 --profile
-```
-
-### CLI Options for `bench`
-
-| Flag | Default | Description |
-| :--- | :--- | :--- |
-| `-m`, `--model <path>` | *(required)* | Path to `.packed` or `.gguf` model |
-| `-p <N>` | `512` | Prompt tokens per run (`pp`) |
-| `-n <N>` | `128` | Generated tokens per run (`tg`) |
-| `-r <N>` | `3` | Number of timed repetitions (after 1 warmup pass) |
-| `-t <N>` | `0` | Thread policy (`0` = auto P+E hybrid, `N` = fixed count) |
-| `--ctx <N>` | `4096` | Allocated KV context capacity (auto-raised to `p + n + 64` if smaller) |
+| `-m`, `--model <path>` | *(required)* | `.packed` or `.gguf` model |
+| `-p`, `--prompt <text>` | `"Hello"` | raw prompt (UTF-8). Special tokens such as `<\|im_start\|>` are recognised |
+| `-n`, `--n-predict <N>` | `128` | maximum tokens to generate |
+| `-t`, `--threads <N>` | `0` | `0` = auto (P-cores + E-cores on demand); `N` = fixed worker count |
+| `--ctx <N>` | `4096` | KV cache capacity |
 | `--isa <tier>` | `auto` | `auto`, `avx_vnni`, `avx2`, `scalar` |
-| `--mem-mode <m>` | `auto` | `ram`, `hybrid`, or `stream` |
-| `--gpu <mode>` | `auto` | `auto`, `vk`, or `off` |
-| `--moe-cache-mb <N>` / `--no-moe-spec` | `0`, prefetch on | Configure MoE cache budget or disable speculative look-ahead prefetch |
-| `--profile` | off | Show stage-by-stage timing averages and MoE hit/spec rates |
+| `--speculate` | off | lossless SuffixDecoding / MTP speculation (output identical to off) |
+| `--temp <T>`, `--top-k`, `--top-p`, `--min-p`, `--seed` | `0` (greedy) / 40 / 0.95 / 0.05 / 0 | sampling; the draw for each position depends only on `(seed, position)`, so `--speculate` stays identical when sampling |
+| `--mem-mode <m>` | `auto` | `qwen35`: `ram`, `hybrid` (pin prefix, map the rest), `stream` (IoRing double-buffered) |
+| `--gpu <mode>` | `auto` | `auto`, `cuda` (NVIDIA), `vk` (Vulkan), `off` |
+| `--moe-cache-mb <N>` / `--moe-cache-slots <N>` | auto | MoE expert-cache size |
+| `--moe-spec` / `--moe-unbuffered` | off / buffered | look-ahead expert prefetch (measured net loss); bypass the OS file cache for expert misses |
+| `--generic` | off | use the general engine for dense `Q8_0` Qwen3 |
+| `--no-mtp` / `--mtp-steps <N>` | MTP on, 3 | `qwen35` models with a NextN head |
+| `--loop-adapter <file>` `--loop T` `--loop-cd w` `--mtp-head <file>` | off | Looped Qwen3.8-27B adapter, see README |
+| `--profile` | off | per-stage timing |
 
-### Comparing Non-VNNI (`AVX2`) vs `AVX-VNNI` on the Same CPU
-```powershell
-.\build\ramyainfer.exe bench -m models\Qwen3-0.6B-Q8_0.packed --isa avx2 -p 512 -n 128 -r 3
-.\build\ramyainfer.exe bench -m models\Qwen3-0.6B-Q8_0.packed --isa avx_vnni -p 512 -n 128 -r 3
-```
+### `bench` options
 
----
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `-p <N>` / `-n <N>` / `-r <N>` | 512 / 128 / 3 | prompt tokens, generated tokens, repetitions (after one warm-up) |
+| `-d <N>` | 0 | context depth before the measured tokens (llama-bench `-d`) |
+| `-t`, `--ctx`, `--isa`, `--mem-mode`, `--gpu`, `--moe-cache-mb`, `--profile` | | as for `run` |
 
-## 7. Running the Automated Verification Suites
-
-If `models\Qwen3-0.6B-Q8_0.gguf` (plus Bonsai / Qwen3.5 models for `--real`) are placed in `models\`:
-
-```powershell
-.\build\test_slice1.exe          # Hardware probe, 0% idle CPU, IoRing, MemoryGovernor, .packed SHA-256, 1000 crash trials
-.\build\test_slice2_kernels.exe  # Tokenizer, Q8 quant, AVX-VNNI & AVX2 bit-exact GEMM/GEMV, GQA=2/4 attn, norms
-.\build\test_slice2.exe          # 60-tok parity vs llama.cpp, 0.000e+00 logit invariance, SuffixDecoding, 1024 ctx
-.\build\test_slice3_kernels.exe  # PQ2_0, Q4_0, Q4_K/Q5_K/Q6_K, NVFP4 JIT parity, FWHT-1024, Inkling2 tokenizer
-.\build\test_slice3.exe --real   # Qwen3.5, MoE cache/routing, prefix reuse & Bonsai 27B (PQ2_0/PTQ1_0) parity
-.\build\test_inkling2.exe        # Inkling2 looped SWA/Full + ShortConv + NVFP4/Q5_K/Q8_0 + MoECache parity
-.\build\test_slice4.exe          # Zero-SDK Vulkan SPIR-V (F32 + Q8_0 P_ROWPANEL8 + chunked + GPU vs CPU bench)
-```
-
----
-
-## 8. Performance Tuning Tips on Windows
-
-1. **Keep `-t 0` (Auto Hybrid Mode):** On Intel 12th–14th Gen / Core Ultra laptops, 4 P-cores alone cannot saturate dual-channel DDR5 fill buffers (`~52 GB/s`). `-t 0` keeps E-cores asleep at `0.000%` idle CPU between prompts while recruiting them dynamically with a P-core tail cutoff during large projections (`56–58 GB/s` DRAM streaming and hybrid `4P+4E` prefill).
-2. **Plug in AC power for sustained runs:** Thin-and-light `45W` laptops throttle clocks after several seconds of heavy AVX prefill (`pp2048`) if running on battery or silent/eco thermal profiles.
-3. **Optional `2 MiB` Windows Large Pages (`SeLockMemoryPrivilege`):** Standard 4 KiB arenas (`hot_4k_hard_ws_min`) work for all standard users out of the box. If you grant "Lock pages in memory" (`secpol.msc`) to your Windows account and reboot, `MemoryGovernor` automatically upgrades weight allocations to `MEM_LARGE_PAGES` (`hot_large_pages`), cutting TLB misses across large models.
-
----
-
-## 9. OpenAI-compatible HTTP server (`serve`)
+## OpenAI-compatible server (`serve`)
 
 ```powershell
-.\build\ramyainfer.exe serve -m models\Qwen3.5-4B-Q4_K_M.packed --port 8080 --ctx 8192 --speculate
+.\build\ramyainfer.exe serve -m models\Qwen3.5-4B-Q4_K_M.packed --port 8080 --ctx 8192
 ```
+
+Options: `--host` (default `127.0.0.1`), `--port` (8080), `--ctx`, `-t`, `--gpu`, `--speculate`, `--alias <name>`,
+`--open` / `--no-open` (open the browser; `web` = `serve --open`).
 
 | Endpoint | Notes |
 | :--- | :--- |
-| `GET /health`, `GET /v1/models` | liveness and model id (`--alias` to rename) |
-| `POST /v1/completions` | `prompt`, `max_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop`, `stream` |
-| `POST /v1/chat/completions` | `messages` (ChatML template), same sampling fields, `enable_thinking: false` (or `chat_template_kwargs.enable_thinking`) to skip Qwen thinking |
+| `GET /` | chat web page |
+| `GET /health`, `GET /v1/models`, `GET /props` | liveness; model id (`--alias` renames it); context size, chat format, architecture |
+| `POST /v1/chat/completions` | `messages`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `max_tokens` / `max_completion_tokens`, `stop`, `stream`, `stream_options.include_usage`. Thinking: `reasoning_effort` (`none`, `low`, `medium`, `high`) or `chat_template_kwargs.enable_thinking` / `enable_thinking`. Default = the model template's default (Qwen3: on, Qwen3.5: off, Inkling: high). |
+| `POST /v1/completions` | raw `prompt`, same sampling fields |
+| `POST /tokenize`, `POST /detokenize` | `{"content": "..."}` ↔ `{"tokens": [...]}` |
 
-Requests are served one at a time. `stream: true` returns Server-Sent Events ending with `data: [DONE]`. With `--speculate`, outputs are identical to non-speculative decoding (also when sampling). Binds to `127.0.0.1` by default; pass `--host 0.0.0.0` only on trusted networks (there is no authentication).
+Responses put the thinking in `reasoning_content` and the answer in `content` (like llama-server). Streaming sends
+Server-Sent Events ending with `data: [DONE]`; the last chunk carries `timings` (`prompt_n`, `prompt_per_second`,
+`predicted_n`, `predicted_per_second`, `cache_n`). Assistant messages may include `reasoning_content`; for Inkling it is
+put back into the prompt so the conversation prefix matches what was generated and the KV cache is reused.
+
+Requests are served one at a time; closing the connection stops generation. There is no authentication: keep the
+default `127.0.0.1` unless you trust the network (`--host 0.0.0.0` exposes it to the whole network).
+
+Any OpenAI-compatible app can use it with base URL `http://127.0.0.1:8080/v1` and any API key.
+
+## Model files: `.gguf` and `.packed`
+
+`.packed` files keep the original GGUF bytes plus weight layouts (`P_ROWPANEL8` structure-of-arrays panels) that the CPU
+kernels stream without gathers. They load faster. `run` and `bench` create the `.packed` next to a `.gguf`
+automatically the first time; `chat`/`web`/`serve` load a `.gguf` directly too.
+
+```powershell
+.\build\ramyainfer.exe pack models\Qwen3-0.6B-Q8_0.gguf            # sibling .packed, original untouched
+.\build\ramyainfer.exe pack --inplace models\Qwen3-0.6B-Q8_0.gguf  # in place, crash-safe journal (not for PTQ1_0, K-quant or MoE models)
+.\build\ramyainfer.exe unpack models\Qwen3-0.6B-Q8_0.packed restored.gguf   # byte-identical GGUF (SHA-256 checked)
+.\build\ramyainfer.exe inspect models\Qwen3-0.6B-Q8_0.gguf
+```
+
+> PQ2_0 (Ternary Bonsai) panels use the bit-plane layout `P_ROWPANEL8_PQ2PL` since 2026-12-01; an older Bonsai
+> `.packed` is rejected at load. Delete it and pack again (about a minute for the 27B).
+
+## Checking your machine
+
+```powershell
+.\build\ramyainfer.exe probe      # CPU features, P/E cores, RAM budget, GPU memory, IoRing support
+.\build\ramyainfer.exe bench-hw   # memory bandwidth, GEMV streaming rate, P vs P+E scaling, GEMM GOP/s
+.\build\ramyainfer.exe bench-io C:\path\to\large_model.gguf   # unbuffered SSD read speed
+```
+
+## Running the verification suites
+
+The suites expect models in `models\` (or `$RI_MODELS_DIR` on Linux): `Qwen3-0.6B-Q8_0.gguf` and its `.packed` for the
+Slice 1–2 suites, plus Qwen3.5 / Bonsai / MoE models for `test_slice3 --real`.
+
+```powershell
+.\build\test_slice1.exe          # hardware probe, 0% idle CPU, IoRing, MemoryGovernor, .packed SHA-256, 1000 crash trials
+.\build\test_slice2_kernels.exe  # tokenizer, Q8 quant, AVX-VNNI & AVX2 bit-exact GEMM/GEMV, attention, norms
+.\build\test_slice2.exe          # 60-token parity vs llama.cpp, logit invariance, SuffixDecoding, 1024 ctx
+.\build\test_slice3_kernels.exe  # PQ2_0, Q4_0, K-quant, NVFP4 JIT parity (1-13 tokens), FWHT, Inkling tokenizer
+.\build\test_slice3.exe --real   # Qwen3.5, MoE cache/routing, prefix reuse, Bonsai 27B parity
+.\build\test_inkling2.exe        # Inkling2 looped SWA/full attention, ShortConv, NVFP4/Q5_K/Q8_0, MoE cache
+.\build\test_slice4.exe          # Vulkan compute (F32 + Q8_0 panels, chunking, GPU vs CPU)
+.\build\test_cuda.exe            # NVIDIA only: CUDA kernels and whole-model GPU decode vs CPU
+```
+
+GitHub Actions (`.github/workflows/build.yml`) builds Windows and Linux on every push and runs the kernel suites,
+the Qwen3-0.6B suites and a chat/server smoke test. Pushing a tag `v*` publishes the release downloads.
+
+## Performance tips
+
+1. **Keep `-t 0`** (the default). On Intel 12th–14th gen laptops 4 P-cores alone cannot saturate dual-channel DDR5;
+   auto mode adds E-cores during large matmuls and keeps them idle otherwise.
+2. **Plug in the charger.** Thin laptops throttle heavily on battery or in quiet/eco power modes.
+3. **Models larger than RAM** (Qwen3-30B-A3B, Inkling 2 Mini, Qwen3.6-35B-A3B on 16 GB): decode speed depends on the
+   SSD and on what is already cached; the first answers are slower than later ones. Close other large programs.
+4. **Optional 2 MiB large pages:** grant your account "Lock pages in memory" (`secpol.msc`) and sign in again; weight
+   memory then uses `MEM_LARGE_PAGES` automatically.

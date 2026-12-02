@@ -6,6 +6,26 @@ A Windows-first, C++20 LLM inference engine designed from bare-metal physics to 
 
 ---
 
+## Start here (no experience needed)
+
+1. **Download** `ramyainfer-windows-x64.zip` (or the Linux `.tar.gz`) from the [Releases page](https://github.com/suyashkrishangarg/ramyainference/releases), right-click it and choose **Extract All**.
+2. **Double-click `ramyainfer.exe`.** It offers to download a model (the AI's "brain", once). Type `y` and press Enter.
+3. **Type your question** and press Enter. Everything runs on your computer; nothing you type is sent anywhere.
+
+Prefer your web browser? Open a terminal in that folder and type `ramyainfer web`. Want a bigger model? `ramyainfer pull` lists them and shows which fit your computer.
+
+The [Guide](GUIDE.md) explains every step in plain words, what to do if something goes wrong, and how to build the program yourself if the Releases page is still empty.
+
+| Command | What it does |
+|---|---|
+| `ramyainfer chat` | chat in the terminal (`--think low` to let it reason first, Ctrl+C stops an answer) |
+| `ramyainfer web` | chat in your browser (built-in page: chat list, streaming, stop, thinking toggle) |
+| `ramyainfer serve` | OpenAI-compatible server for other apps: `http://127.0.0.1:8080/v1` (llama-server-style `reasoning_content`, `timings`, `/props`, `/tokenize`) |
+| `ramyainfer pull [name]` | list / download tested models |
+| `ramyainfer run`, `bench`, `tokenize` | raw prompts, benchmarks, token ids |
+
+---
+
 ## Slices 3–5 Status: MoE (>RAM), Hybrid Qwen3.5, Ternary Bonsai 27B, Inkling-2-Mini & Vulkan GPU
 
 Decode on MoE models larger than RAM depends on expert reads from the SSD and varies strongly with cache state (± up to 2–5 t/s between runs); our two-level expert cache (pinned frequency-protected arena + OS standby via buffered reads) keeps it ahead of llama.cpp's mmap, by a much wider margin when the SSD throttles. All numbers are measured back-to-back on Windows 11 x64 (`i5-13420H` 4P+4E, 16 GiB DDR5-4800, Intel UHD Graphics, NVMe SSD; CPU `-t 4` for reference engines); details and full verification logs in [progress.md](progress.md).
@@ -14,7 +34,7 @@ Decode on MoE models larger than RAM depends on expert reads from the SSD and va
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Qwen3.6-35B-A3B** (MoE > RAM) | `qwen35moe` / UD-Q4_K_M | `pp64` (cold, `-r 1`) | **46.18 t/s** | 9.62 t/s | **4.8×** |
 | **Qwen3.6-35B-A3B** (MoE > RAM) | `qwen35moe` / UD-Q4_K_M | `tg64` | **6.24–7.66 t/s** | 1.93–4.48 t/s | **~1.5–3.4×** (healthy SSD, alternating runs; high variance, I/O bound) |
-| **Inkling-2-Mini** (Looped MoE > RAM) | `inkling2_loop` / NVFP4+Q5_K | `pp64` / `tg64` | **35.39** / **5.30–6.36 t/s** | 7.10 / 4.80–5.01 t/s | **5.0×** / **+10–27%** (healthy SSD, alternating runs) |
+| **Inkling-2-Mini** (Looped MoE > RAM) | `inkling2_loop` / NVFP4+Q5_K | `pp64` / `tg32` | **32.06–38.98** / **4.72–7.49 t/s** | 9.99 / 5.13 t/s | **3.2–3.9×** / **−8% to +46%** (2026-12-03, ours–llama.cpp–ours; our second run followed llama.cpp's use of the page cache; prefill re-measured after the 6-token kernel fix) |
 | **Qwen3-30B-A3B** (MoE > RAM) | `qwen3moe` / Q4_K_M | `pp64` / `tg64` | **64.56** / **7.44–11.38 t/s** | 9.77 / 2.65–3.18 t/s | **6.6×** / **~2.8–3.5×** (healthy SSD, alternating runs) |
 | **Ternary-Bonsai-2.5-27B** | `qwen35` / `PQ2_0` | `pp64` / gen (MTP) | **23.44** / **8.45 t/s** | 10.45 / 3.82 `tg32` (PrismML) | **2.2× / 2.2×** |
 | **Ternary-Bonsai-2.5-27B** | `qwen35` / `PTQ1_0` | `pp64` / `tg32` | **17.54** / **5.09 t/s** | 2.32 / 1.68 (PrismML) | **7.6× / 3.0×** |
@@ -26,9 +46,10 @@ Decode on MoE models larger than RAM depends on expert reads from the SSD and va
 | **Qwen3-8B** (long context) | `qwen3` / Q4_K_M | `pp512` / `tg32` `@ d2048` | **28.83–32.21** / **6.24–7.37 t/s** | 23.28–25.31 / 5.51–5.56 t/s | **+14–38% / +13–33%** |
 
 - **Quality & Correctness Gates (7/7 test binaries passed):** Bonsai 27B (`PQ2_0` and `PTQ1_0`), `Qwen3-8B-Q4_K_M`, `Qwen3.5-0.8B-Q8_0`, `Qwen3-0.6B-Q8_0`, and `Inkling-2-Mini` (`24/24` tok) greedy outputs match reference engines, and Vulkan `--gpu vk` is 20/20 token-identical to CPU `--gpu off`.
+- **Inkling-2-Mini fix (2026-12-03):** prompts that sent 6 or more tokens to one expert in a prefill batch (most chat prompts) gave garbage because the 6-token NVFP4 kernel tile overwrote two constant registers. Fixed and covered by a test that now fails on any mismatch; a 22-token prompt's 48-token greedy continuation is byte-identical to llama.cpp, and batched prefill equals token-by-token decode. Earlier parity checks used a 5-token prompt and missed it (details in [progress.md](progress.md)).
 - **Supported Formats:** `Q8_0`, `Q4_0`, `PQ2_0`, `PTQ1_0`, `Q4_K`, `Q5_K`, `Q6_K`, `NVFP4`, `F32`/`BF16`.
 - **Supported Architectures:** `qwen3`, `qwen35` (Gated DeltaNet hybrid, MTP, Prism Hadamard, tied/untied heads), `qwen3moe`, `qwen35moe`, `inkling2`, `inkling2_loop`.
-- **OpenAI Server:** `ramyainfer.exe serve` provides `/health`, `/v1/models`, `/v1/completions`, and `/v1/chat/completions` (streaming SSE, `stop`, sampling, prompt-prefix reuse).
+- **Chat, web UI and OpenAI server for every supported model (incl. Inkling 2 Mini):** `chat` (terminal), `web` (built-in page), `serve` (`/v1/chat/completions` and `/v1/completions` with streaming, `stop`, sampling, `reasoning_content`, prompt-prefix reuse; `/props`, `/tokenize`, `/detokenize`, `/health`, `/v1/models`).
 
 ---
 
@@ -97,9 +118,14 @@ cmd /c "call `"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC
 
 *(Adjust the `vcvars64.bat` path if you installed full Visual Studio Community/Pro instead of Build Tools.)*
 
-### Pack & Run a Model
+### Chat, Pack & Run a Model
 
 ```powershell
+# Chat (terminal / browser); without -m it uses the model in .\models or asks which one
+.\build\ramyainfer.exe pull qwen3-0.6b
+.\build\ramyainfer.exe chat
+.\build\ramyainfer.exe web
+
 # Optional: pre-pack a Qwen3 GGUF into .packed (also auto-created if you pass .gguf directly to run/bench)
 .\build\ramyainfer.exe pack models\Qwen3-0.6B-Q8_0.gguf
 
@@ -151,7 +177,8 @@ Quality: on 6 GSM8K-style problems all of T=1/2/3 scored 6/6 with similar thinki
 
 ## Documentation
 
-- **[Usage Guide](GUIDE.md)** — Complete step-by-step installation, CLI reference, tuning flags, troubleshooting, and testing guide.
+- **[Guide](GUIDE.md)** — Part 1: step-by-step for complete beginners (download, first chat, web chat, choosing a model, troubleshooting). Part 2: building, every command and flag, server API, tests.
+- **[Third-party notices](THIRD_PARTY_NOTICES.md)** — licenses of the bundled Xbyak and xxHash code.
 - **[Architecture](ARCHITECTURE.md)** — Deep technical design across CPU/GPU tiers, memory governance, packing format, and hybrid DeltaNet speculation.
 - **[Research Notes](RESEARCH.md)** — Hardware roofline calculations, upstream findings, and format specifications (`PQ2_0`, `PTQ1_0`, Hadamard, Inkling 2 Mini).
 - **[Progress Log](progress.md)** — Ground-truth verified test gates and hardware benchmark history.
