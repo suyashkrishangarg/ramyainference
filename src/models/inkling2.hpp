@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/moe_cache.hpp"
+#include <atomic>
 #include "core/packed_format.hpp"
 #include "core/sampling.hpp"
 #include "core/thread_pool.hpp"
@@ -261,7 +262,7 @@ private:
     std::vector<int32_t> state_tokens_;
     Sampler* active_sampler_ = nullptr;
     bool loaded_ = false;
-    bool stop_requested_ = false;
+    std::atomic<bool> stop_requested_{false}; // set from other threads (Ctrl+C, server stop)
     bool in_generate_ = false;
     std::unique_ptr<vk::GpuVkBackend> gpu_;
     bool gpu_init_attempted_ = false;

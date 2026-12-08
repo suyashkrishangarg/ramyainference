@@ -57,14 +57,20 @@ The answer appears word by word. Then type your next message.
    ```
    ramyainfer web
    ```
-4. Your web browser opens a chat page. Type in the box at the bottom and press **Enter**.
-   - **New chat** (left side) starts a fresh conversation. Old chats stay in the list.
-   - **Stop** ends an answer early.
-   - **Think first** makes the model reason before answering: slower, often better for maths and tricky questions.
-   - **Settings**: instructions for the assistant (for example "Answer in simple words"), creativity, longest answer.
+4. Your web browser opens a chat page (the same one llama.cpp uses). Type in the box at the bottom and press **Enter**.
+   - The **list on the left** keeps your old chats; **New chat** starts a fresh one.
+   - **Reasoning** (above an answer) shows what the model thought before answering. Click it to open it.
+   - The **light bulb** next to the model name chooses how much it thinks first: Off is fastest, more thinking is
+     slower but often better for maths and tricky questions.
+   - **Skip reasoning** (while it is thinking) makes it stop thinking and answer right away. **Stop** ends the answer.
+   - Under each answer: copy, edit, try again, and the speed (tokens per second).
+   - The **gear** (settings) has instructions for the assistant (for example "Answer in simple words"), creativity
+     (temperature) and much more.
 5. Keep the black window open while you chat. When you are done, close the browser tab and the black window.
 
-The page is only reachable from your own computer.
+The page is only reachable from your own computer. Your chats are saved in your browser, not sent anywhere.
+Pictures, voice and tools are not supported yet (the page may show buttons for them).
+A simpler page is at `http://127.0.0.1:8080/lite`.
 
 ## Choosing a model
 
@@ -249,18 +255,23 @@ Options: `--host` (default `127.0.0.1`), `--port` (8080), `--ctx`, `-t`, `--gpu`
 
 | Endpoint | Notes |
 | :--- | :--- |
-| `GET /` | chat web page |
-| `GET /health`, `GET /v1/models`, `GET /props` | liveness; model id (`--alias` renames it); context size, chat format, architecture |
+| `GET /` | llama.cpp's chat web UI (prebuilt, `third_party/llama-ui`, served gzipped); `GET /lite`: our small page |
+| `GET /health`, `GET /v1/models`, `GET /props` | liveness; model id (`--alias` renames it); llama-server-style props: context size, `chat_template`, `chat_template_caps` (Inkling lists effort levels), plus `chat_format`, `architecture`, `description` |
+| `GET /slots` | one slot; `is_processing` while a reply is generated |
 | `POST /v1/chat/completions` | `messages`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `max_tokens` / `max_completion_tokens`, `stop`, `stream`, `stream_options.include_usage`. Thinking: `reasoning_effort` (`none`, `low`, `medium`, `high`) or `chat_template_kwargs.enable_thinking` / `enable_thinking`. Default = the model template's default (Qwen3: on, Qwen3.5: off, Inkling: high). |
 | `POST /v1/completions` | raw `prompt`, same sampling fields |
 | `POST /tokenize`, `POST /detokenize` | `{"content": "..."}` ↔ `{"tokens": [...]}` |
+| `POST /v1/chat/completions/control` | `{"id": "...", "action": "reasoning_end"}`: the reply being generated stops thinking and answers (the web UI's "Skip reasoning") |
+| `DELETE /v1/stream` | stops the reply being generated (the web UI's Stop) |
 
 Responses put the thinking in `reasoning_content` and the answer in `content` (like llama-server). Streaming sends
 Server-Sent Events ending with `data: [DONE]`; the last chunk carries `timings` (`prompt_n`, `prompt_per_second`,
-`predicted_n`, `predicted_per_second`, `cache_n`). Assistant messages may include `reasoning_content`; for Inkling it is
+`predicted_n`, `predicted_per_second`, `cache_n`). With `"timings_per_token": true` every chunk carries live
+timings, and `"return_progress": true` adds `prompt_progress` (llama-server extensions the web UI uses). Assistant messages may include `reasoning_content`; for Inkling it is
 put back into the prompt so the conversation prefix matches what was generated and the KV cache is reused.
 
-Requests are served one at a time; closing the connection stops generation. There is no authentication: keep the
+Replies are generated one at a time (other requests are answered meanwhile); closing the connection stops
+generation. `tools` / function calling is not supported: `tools` in a request is ignored. There is no authentication: keep the
 default `127.0.0.1` unless you trust the network (`--host 0.0.0.0` exposes it to the whole network).
 
 Any OpenAI-compatible app can use it with base URL `http://127.0.0.1:8080/v1` and any API key.

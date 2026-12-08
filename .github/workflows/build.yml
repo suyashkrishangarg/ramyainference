@@ -66,7 +66,9 @@ jobs:
           curl -s localhost:8099/v1/chat/completions -H 'Content-Type: application/json' \
             -d '{"messages":[{"role":"user","content":"What is the capital of France? Answer in one word."}],"temperature":0,"reasoning_effort":"none","max_tokens":10}' | tee reply.json
           grep -q 'Paris' reply.json
-          curl -s -o page.html localhost:8099/ && grep -q '<title>' page.html
+          curl -s --compressed -o page.html localhost:8099/ && grep -q '_app/immutable' page.html
+          curl -s -o lite.html localhost:8099/lite && grep -q '<title>' lite.html
+          curl -s localhost:8099/props | grep -q chat_template_caps
           taskkill //F //IM ramyainfer.exe || true
       - name: Package
         shell: bash
@@ -121,7 +123,9 @@ jobs:
           curl -s localhost:8099/v1/chat/completions -H 'Content-Type: application/json' \
             -d '{"messages":[{"role":"user","content":"What is the capital of France? Answer in one word."}],"temperature":0,"reasoning_effort":"none","max_tokens":10}' | tee reply.json
           grep -q 'Paris' reply.json
-          curl -s -o page.html localhost:8099/ && grep -q '<title>' page.html
+          curl -s --compressed -o page.html localhost:8099/ && grep -q '_app/immutable' page.html
+          curl -s -o lite.html localhost:8099/lite && grep -q '<title>' lite.html
+          curl -s localhost:8099/props | grep -q chat_template_caps
           kill %1 || true
       - name: Package
         run: |

@@ -94,7 +94,20 @@ file(WRITE ${CMAKE_BINARY_DIR}/generated/webui_html.inc
      "static const unsigned char kWebUiHtml[] = {${WEBUI_BYTES}0x00};
 ")
 
-add_executable(ramyainfer src/app/main.cpp src/app/server.cpp src/app/engine.cpp src/app/chat_cli.cpp src/app/model_store.cpp)
+# llama.cpp's chat web UI (MIT, prebuilt, see third_party/llama-ui/README.md), gzipped into the executable.
+set(LLAMA_UI_ARCHIVE ${CMAKE_SOURCE_DIR}/third_party/llama-ui/llama-ui-b12669.tar.gz)
+set(LLAMA_UI_CPP ${CMAKE_BINARY_DIR}/generated/llama_ui_assets.cpp)
+add_custom_command(
+    OUTPUT ${LLAMA_UI_CPP}
+    COMMAND ${CMAKE_COMMAND} -DARCHIVE=${LLAMA_UI_ARCHIVE} -DOUT=${LLAMA_UI_CPP}
+            -DWORK=${CMAKE_BINARY_DIR}/llama_ui_work -P ${CMAKE_SOURCE_DIR}/cmake/embed_llama_ui.cmake
+    DEPENDS ${LLAMA_UI_ARCHIVE} ${CMAKE_SOURCE_DIR}/cmake/embed_llama_ui.cmake
+    COMMENT "Embedding the llama.cpp web UI"
+    VERBATIM)
+
+add_executable(ramyainfer src/app/main.cpp src/app/server.cpp src/app/engine.cpp src/app/chat_cli.cpp src/app/model_store.cpp
+               ${LLAMA_UI_CPP})
+target_include_directories(ramyainfer PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_include_directories(ramyainfer PRIVATE ${CMAKE_BINARY_DIR}/generated)
 target_link_libraries(ramyainfer PRIVATE winfer_core)
 if(WIN32)

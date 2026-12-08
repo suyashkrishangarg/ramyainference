@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/moe_cache.hpp"
+#include <atomic>
 #include "core/packed_format.hpp"
 #include "core/sampling.hpp"
 #include "core/thread_pool.hpp"
@@ -412,7 +413,7 @@ private:
     bool uses_kq_ = false;
     int  act_mode_ = 0;                 // prepare_act_kq mode: 0 Q8_0, 1 Q8_0+Q8_K, 2 Q8_K only              // model has Q4_K/Q5_K/Q6_K weights -> also build Q8_K activations
     Sampler* active_sampler_ = nullptr; // set for the duration of generate(); nullptr = greedy
-    bool stop_requested_ = false;
+    std::atomic<bool> stop_requested_{false}; // set from other threads (Ctrl+C, server stop)
     bool in_generate_ = false;
     bool state_tokens_valid_ = false;
     std::vector<int32_t> state_tokens_; // tokens whose effects are in the KV cache / DeltaNet state       // set by request_stop() (e.g. from on_token) to end generate() early

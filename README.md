@@ -19,7 +19,7 @@ The [Guide](GUIDE.md) explains every step in plain words, what to do if somethin
 | Command | What it does |
 |---|---|
 | `ramyainfer chat` | chat in the terminal (`--think low` to let it reason first, Ctrl+C stops an answer) |
-| `ramyainfer web` | chat in your browser (built-in page: chat list, streaming, stop, thinking toggle) |
+| `ramyainfer web` | chat in your browser, with llama.cpp's chat page built in (chat list, thinking control, skip reasoning, stop, edit, regenerate) |
 | `ramyainfer serve` | OpenAI-compatible server for other apps: `http://127.0.0.1:8080/v1` (llama-server-style `reasoning_content`, `timings`, `/props`, `/tokenize`) |
 | `ramyainfer pull [name]` | list / download tested models |
 | `ramyainfer run`, `bench`, `tokenize` | raw prompts, benchmarks, token ids |
@@ -49,7 +49,7 @@ Decode on MoE models larger than RAM depends on expert reads from the SSD and va
 - **Inkling-2-Mini fix (2026-12-03):** prompts that sent 6 or more tokens to one expert in a prefill batch (most chat prompts) gave garbage because the 6-token NVFP4 kernel tile overwrote two constant registers. Fixed and covered by a test that now fails on any mismatch; a 22-token prompt's 48-token greedy continuation is byte-identical to llama.cpp, and batched prefill equals token-by-token decode. Earlier parity checks used a 5-token prompt and missed it (details in [progress.md](progress.md)).
 - **Supported Formats:** `Q8_0`, `Q4_0`, `PQ2_0`, `PTQ1_0`, `Q4_K`, `Q5_K`, `Q6_K`, `NVFP4`, `F32`/`BF16`.
 - **Supported Architectures:** `qwen3`, `qwen35` (Gated DeltaNet hybrid, MTP, Prism Hadamard, tied/untied heads), `qwen3moe`, `qwen35moe`, `inkling2`, `inkling2_loop`.
-- **Chat, web UI and OpenAI server for every supported model (incl. Inkling 2 Mini):** `chat` (terminal), `web` (built-in page), `serve` (`/v1/chat/completions` and `/v1/completions` with streaming, `stop`, sampling, `reasoning_content`, prompt-prefix reuse; `/props`, `/tokenize`, `/detokenize`, `/health`, `/v1/models`).
+- **Chat, web UI and OpenAI server for every supported model (incl. Inkling 2 Mini):** `chat` (terminal), `web` (llama.cpp's prebuilt chat UI, MIT, embedded; our small page at `/lite`), `serve` (`/v1/chat/completions` and `/v1/completions` with streaming, `stop`, sampling, `reasoning_content`, live `timings`, skip-reasoning control, prompt-prefix reuse; llama-server-style `/props`, `/slots`, `/tokenize`, `/detokenize`, `/health`, `/v1/models`).
 
 ---
 

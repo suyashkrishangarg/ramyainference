@@ -46,3 +46,31 @@ SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PRO
 SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
 WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+## llama.cpp web UI ("Llama Chat") (https://github.com/ggml-org/llama.cpp, `ui/apps/chat`)
+
+The chat page served by `ramyainfer web` / `serve` is llama.cpp's prebuilt web UI, unmodified
+(`third_party/llama-ui/`, tag b12669).
+
+MIT License
+
+Copyright (c) ggml
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the Software without restriction, including without limitation the
+rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit
+persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the
+Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE
+WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+That bundle is compiled from JavaScript libraries listed in llama.cpp's `ui/apps/chat/package.json`, under their own
+licenses, among them: Svelte, SvelteKit, bits-ui, svelte-sonner, vaul-svelte, mode-watcher, CodeMirror, Lezer,
+unified / remark / rehype, KaTeX, fflate, uuid, clsx, Tailwind CSS, tailwind-merge, tailwind-variants and the Model
+Context Protocol SDK (MIT); Lucide (ISC); highlight.js (BSD-3-Clause); Dexie, PDF.js and @internationalized/date
+(Apache-2.0); DOMPurify (Apache-2.0 or MPL-2.0). Their license texts are available from each project.

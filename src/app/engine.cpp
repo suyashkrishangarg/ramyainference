@@ -6,6 +6,7 @@
 #include "models/qwen35.hpp"
 
 #include <cstdio>
+#include <filesystem>
 #include <string_view>
 
 namespace winfer {
@@ -52,6 +53,7 @@ public:
         if (auto r = model_.load(o.model_path, rc); !r) return r.error();
         speculate_ = o.speculate;
         arch_ = arch;
+        set_file_info(o.model_path, tmpl);
         // Qwen3.5-style templates prefill "<think>\n" when thinking is on; Qwen3 lets the model open it.
         style_ = (tmpl.find("enable_thinking is defined and enable_thinking is true") != std::string::npos)
                      ? ChatStyle::Qwen35 : ChatStyle::Qwen3;
@@ -91,7 +93,7 @@ private:
 
 class InklingEngine final : public ChatEngine {
 public:
-    Result<void> load(const EngineOptions& o, const std::string& arch) {
+    Result<void> load(const EngineOptions& o, const std::string& arch, const std::string& tmpl) {
         Inkling2RunConfig rc;
         rc.max_context = o.max_context;
         rc.threads = o.threads;
@@ -99,6 +101,7 @@ public:
         rc.gpu_mode = o.gpu_mode;
         if (auto r = model_.load(o.model_path, rc); !r) return r.error();
         arch_ = arch;
+        set_file_info(o.model_path, tmpl);
         style_ = ChatStyle::Inkling;
         ctx_ = o.max_context;
         char buf[256];
@@ -140,6 +143,13 @@ private:
 
 } // namespace
 
+void ChatEngine::set_file_info(const std::wstring& path, const std::string& tmpl) {
+    chat_template_ = tmpl;
+    std::error_code ec;
+    const auto n = std::filesystem::file_size(std::filesystem::path(path), ec);
+    file_bytes_ = ec ? 0 : static_cast<uint64_t>(n);
+}
+
 bool ChatEngine::is_end_token(int32_t id) const {
     const Tokenizer& t = tokenizer();
     return id == t.eos_id() || (t.im_end_id() >= 0 && id == t.im_end_id());
@@ -150,7 +160,7 @@ Result<std::unique_ptr<ChatEngine>> load_chat_engine(const EngineOptions& opt) {
     if (!h) return h.error();
     if (h->arch == "inkling2" || h->arch == "inkling2_loop") {
         auto e = std::make_unique<InklingEngine>();
-        if (auto r = e->load(opt, h->arch); !r) return r.error();
+        if (auto r = e->load(opt, h->arch, h->chat_template); !r) return r.error();
         return std::unique_ptr<ChatEngine>(std::move(e));
     }
     if (h->arch == "qwen3" || h->arch == "qwen35" || h->arch == "qwen3moe" || h->arch == "qwen35moe") {
@@ -168,7 +178,7 @@ bool parse_reasoning(std::string_view s, Reasoning& out) {
     if (s == "off" || s == "none" || s == "0" || s == "false" || s == "no") { out = Reasoning::Off; return true; }
     if (s == "low" || s == "on" || s == "1" || s == "true" || s == "yes") { out = Reasoning::Low; return true; }
     if (s == "medium") { out = Reasoning::Medium; return true; }
-    if (s == "high") { out = Reasoning::High; return true; }
+    if (s == "high" || s == "xhigh" || s == "max") { out = Reasoning::High; return true; }
     return false;
 }
 

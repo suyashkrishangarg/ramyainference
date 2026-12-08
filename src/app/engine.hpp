@@ -61,11 +61,16 @@ public:
 
     ChatStyle style() const { return style_; }
     const std::string& arch() const { return arch_; }
+    const std::string& chat_template() const { return chat_template_; } // the GGUF's Jinja template (for clients)
+    uint64_t file_bytes() const { return file_bytes_; }
     bool is_end_token(int32_t id) const;
 
 protected:
     ChatStyle style_ = ChatStyle::Qwen3;
     std::string arch_;
+    std::string chat_template_;
+    uint64_t file_bytes_ = 0;
+    void set_file_info(const std::wstring& path, const std::string& tmpl);
 };
 
 Result<std::unique_ptr<ChatEngine>> load_chat_engine(const EngineOptions& opt);
