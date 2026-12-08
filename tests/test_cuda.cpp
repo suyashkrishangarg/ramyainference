@@ -1561,7 +1561,7 @@ int main(int argc, char** argv) {
     }
     if (argc == 2 && std::strcmp(argv[1], "--kquant-emulate-only") == 0) return 0;
     std::setvbuf(stdout, nullptr, _IONBF, 0); // live progress in notebooks / pipes
-    std::printf("CUDA test: initializing driver + JIT-compiling kernels...\n");
+    std::printf("CUDA test: initializing driver + loading kernels...\n");
     cuda::CudaBackend cb;
     if (auto r = cb.init(); !r) {
         std::printf("[SKIP] %s\n", r.error().message.c_str());

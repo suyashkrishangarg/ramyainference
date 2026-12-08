@@ -83,6 +83,7 @@ const DriverApi* load_driver(std::string* why_not) {
             all &= bind(api.lib, api.cuStreamDestroy, "cuStreamDestroy", "cuStreamDestroy_v2");
             all &= bind(api.lib, api.cuStreamSynchronize, "cuStreamSynchronize");
             all &= bind(api.lib, api.cuModuleLoadDataEx, "cuModuleLoadDataEx");
+            all &= bind(api.lib, api.cuModuleLoadData, "cuModuleLoadData");
             all &= bind(api.lib, api.cuModuleUnload, "cuModuleUnload");
             all &= bind(api.lib, api.cuModuleGetFunction, "cuModuleGetFunction");
             all &= bind(api.lib, api.cuLaunchKernel, "cuLaunchKernel");

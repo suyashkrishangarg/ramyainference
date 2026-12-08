@@ -1,8 +1,11 @@
 #include "gpu_cuda/cuda_backend.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <tuple>
 #include <vector>
 #include "kernels/kquant.hpp"
 #ifdef _WIN32
@@ -13,6 +16,7 @@ namespace winfer::cuda {
 
 namespace {
 #include "gpu_cuda/kernels_ptx.inc"
+#include "gpu_cuda/kernels_cubin.inc"
 void release_mapped_host_pages(const void* host, size_t bytes) {
 #ifdef _WIN32
     MEMORY_BASIC_INFORMATION info{};
@@ -86,27 +90,44 @@ Result<void> CudaBackend::init() {
     if (auto r = check(api_->cuDevicePrimaryCtxRetain(&ctx_, dev_), "cuDevicePrimaryCtxRetain"); !r) return r;
     if (auto r = make_current(); !r) return r;
 
-    // JIT the embedded PTX for this GPU (the driver caches the result on disk between runs).
-    std::vector<char> err_log(8192, 0);
-    int opts[2] = {CU_JIT_ERROR_LOG_BUFFER, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES};
-    void* vals[2] = {err_log.data(), reinterpret_cast<void*>(static_cast<uintptr_t>(err_log.size()))};
-    const CUresult lr = api_->cuModuleLoadDataEx(&mod_, kPtx_matmul, 2, opts, vals);
-    if (lr != CUDA_SUCCESS) {
-        const std::string msg = "cuda: PTX JIT failed: " + error_string(*api_, lr) + " " + err_log.data();
-        shutdown();
-        return fail(msg);
-    }
-    const CUresult lr2 = api_->cuModuleLoadDataEx(&mod_decode_, kPtx_decode, 2, opts, vals);
-    if (lr2 != CUDA_SUCCESS) {
-        const std::string msg = "cuda: PTX JIT (decode) failed: " + error_string(*api_, lr2) + " " + err_log.data();
-        shutdown();
-        return fail(msg);
-    }
-    const CUresult lrq = api_->cuModuleLoadDataEx(&mod_qwen35_, kPtx_qwen35, 2, opts, vals);
-    if (lrq != CUDA_SUCCESS) {
-        const std::string msg = "cuda: PTX JIT (qwen35) failed: " + error_string(*api_, lrq) + " " + err_log.data();
-        shutdown();
-        return fail(msg);
+    // Load each kernel module: the precompiled cubin for this GPU generation when one is embedded (instant, and it
+    // works with any driver that supports CUDA 12), else the PTX, which the driver JIT-compiles (seconds to minutes
+    // on a slow CPU the first time, cached on disk afterwards; needs a driver at least as new as the PTX).
+    const auto t_load0 = std::chrono::steady_clock::now();
+    int jit_modules = 0;
+    auto load_module = [&](CUmodule* mod, const char* name, const char* ptx) -> Result<void> {
+        const CubinEntry* best = nullptr;
+        const int dev_sm = info_.cc_major * 10 + info_.cc_minor;
+        if (!std::getenv("RI_CUDA_FORCE_PTX")) {
+            for (const CubinEntry& e : kCubins) {
+                // SASS runs on the same major architecture with an equal or newer minor version.
+                if (std::strcmp(e.module, name) != 0 || e.sm / 10 != info_.cc_major || e.sm > dev_sm) continue;
+                if (!best || e.sm > best->sm) best = &e;
+            }
+        }
+        if (best && api_->cuModuleLoadData(mod, best->data) == CUDA_SUCCESS) {
+            if (info_.kernel_source.empty()) info_.kernel_source = "cubin sm_" + std::to_string(best->sm);
+            return {};
+        }
+        std::vector<char> err_log(8192, 0);
+        int opts[2] = {CU_JIT_ERROR_LOG_BUFFER, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES};
+        void* vals[2] = {err_log.data(), reinterpret_cast<void*>(static_cast<uintptr_t>(err_log.size()))};
+        const CUresult lr = api_->cuModuleLoadDataEx(mod, ptx, 2, opts, vals);
+        if (lr != CUDA_SUCCESS)
+            return fail(std::string("cuda: PTX JIT (") + name + ") failed: " + error_string(*api_, lr) + " " +
+                        err_log.data() + (lr == CUDA_ERROR_UNSUPPORTED_PTX_VERSION
+                                              ? " (the NVIDIA driver is older than the kernels; update the driver)"
+                                              : ""));
+        ++jit_modules;
+        info_.kernel_source = "PTX JIT";
+        return {};
+    };
+    for (auto [mod, name, ptx] : {std::tuple{&mod_, "matmul", kPtx_matmul}, std::tuple{&mod_decode_, "decode", kPtx_decode},
+                                  std::tuple{&mod_qwen35_, "qwen35", kPtx_qwen35}}) {
+        if (auto r = load_module(mod, name, ptx); !r) {
+            shutdown();
+            return r;
+        }
     }
     if (auto r = check(api_->cuModuleGetFunction(&fn_q8p8_gemm_, mod_, "q8p8_gemm"), "get q8p8_gemm"); !r) return r;
     if (auto r = check(api_->cuModuleGetFunction(&fn_q8p8_gemv_, mod_, "q8p8_gemv"), "get q8p8_gemv"); !r) return r;
@@ -122,17 +143,17 @@ Result<void> CudaBackend::init() {
         if (auto r = check(api_->cuModuleGetFunction(&fn_kq_gemm_[i], mod_, kq_gemm_names[i]), kq_gemm_names[i]); !r) return r;
     }
     if (info_.cc_major >= 8) {
-        const CUresult lr3 = api_->cuModuleLoadDataEx(&mod_sm80_, kPtx_matmul_sm80, 2, opts, vals);
-        if (lr3 != CUDA_SUCCESS) {
-            const std::string msg = "cuda: PTX JIT (sm80) failed: " + error_string(*api_, lr3) + " " + err_log.data();
+        if (auto r = load_module(&mod_sm80_, "matmul_sm80", kPtx_matmul_sm80); !r) {
             shutdown();
-            return fail(msg);
+            return r;
         }
         const char* kq_tc_names[] = {"q4k_gemm_tc", "q5k_gemm_tc", "q6k_gemm_tc"};
         for (int i = 0; i < 3; ++i) {
             if (auto r = check(api_->cuModuleGetFunction(&fn_kq_gemm_tc_[i], mod_sm80_, kq_tc_names[i]), kq_tc_names[i]); !r) return r;
         }
     }
+    info_.kernel_load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_load0).count();
+    if (jit_modules > 0) info_.kernel_source = "PTX JIT";
     recompute_cache_budget();
     ready_ = true;
     return {};
@@ -198,10 +219,11 @@ void CudaBackend::shutdown() {
 
 std::string CudaBackend::describe() const {
     char buf[384];
-    std::snprintf(buf, sizeof(buf), "%s (CUDA sm_%d%d, %d SMs, %.1f GiB, ~%.0f GB/s, driver %d.%d)",
+    std::snprintf(buf, sizeof(buf), "%s (CUDA sm_%d%d, %d SMs, %.1f GiB, ~%.0f GB/s, driver %d.%d, kernels: %s in %.0f ms)",
                   info_.name.c_str(), info_.cc_major, info_.cc_minor, info_.sm_count,
                   info_.vram_bytes / (1024.0 * 1024.0 * 1024.0), info_.peak_dram_gbps,
-                  info_.driver_version / 1000, (info_.driver_version % 1000) / 10);
+                  info_.driver_version / 1000, (info_.driver_version % 1000) / 10, info_.kernel_source.c_str(),
+                  info_.kernel_load_ms);
     return buf;
 }
 

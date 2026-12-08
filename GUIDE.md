@@ -166,7 +166,8 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build
 ```
 
 On Google Colab, `notebooks/colab_ramyainference.ipynb` builds this engine and llama.cpp, downloads every supported
-model, runs all tests and benchmarks both engines on CPU and GPU in one **Run all**.
+model, runs all tests and benchmarks both engines on CPU and GPU in one **Run all** (3–4 hours).
+`notebooks/colab_gpu_quick.ipynb` is the short version (30–45 minutes): GPU benchmarks of four models only.
 
 Built programs in `build/`:
 - `ramyainfer` — the program (all commands below)

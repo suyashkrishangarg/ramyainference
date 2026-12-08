@@ -2,7 +2,7 @@
 
 // CUDA compute backend (NVIDIA GPUs, Windows + Linux). Same matmul contract as the Vulkan backend so the models'
 // existing GPU dispatch points use it unchanged: Y[M, N] = X[M, K] * W[N, K]^T with W either row-major F32 or
-// winfer P_ROWPANEL8 Q8_0. Kernels are embedded PTX (scripts/gen_cuda_ptx.py), JIT-compiled by the driver.
+// winfer P_ROWPANEL8 Q8_0. Kernels are embedded cubins per GPU generation plus PTX for the rest (scripts/gen_cuda_ptx.py).
 #include "core/types.hpp"
 #include "gpu_cuda/cuda_driver.hpp"
 
@@ -23,6 +23,8 @@ struct CudaDeviceInfo {
     uint64_t vram_bytes = 0;
     uint64_t l2_bytes = 0;
     double peak_dram_gbps = 0.0; // from memory clock x bus width (theoretical)
+    std::string kernel_source;   // "cubin sm_XY" (precompiled) or "PTX JIT"
+    double kernel_load_ms = 0.0; // time to load all kernel modules
 };
 
 class CudaBackend {
