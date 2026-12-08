@@ -2749,7 +2749,7 @@ void dispatch_rowpanel8_matmul(const RowPanel8Ops& ops, ComputePool& pool,
             const uint64_t p_ch = (total_groups >= 4096) ? 32 : 16;
             const uint64_t e_ch = (total_groups >= 4096) ? 16 : 4;
             const uint64_t e_cut = (total_groups >= 4096) ? 128 : 32;
-            pool.parallel_for_dynamic(total_groups, p_ch, gemv_work, false, e_ch, e_cut);
+            pool.parallel_for_dynamic(total_groups, p_ch, gemv_work, pool.decode_ecores(), e_ch, e_cut);
         } else {
             pool.parallel_for_range(total_groups, 1, gemv_work);
         }
@@ -2759,7 +2759,7 @@ void dispatch_rowpanel8_matmul(const RowPanel8Ops& ops, ComputePool& pool,
     if (M >= 16 || ops.pq2pl) {
         pool.parallel_for_dynamic(total_groups, 8, [&](uint64_t gb, uint64_t ge, uint32_t) {
             eval_panel_range_batched(ops, packed_w, act, out, cols, rows, gb, ge);
-        }, M >= 16, 2, 48);
+        }, M >= 16 || pool.decode_ecores(), 2, 48);
     } else {
         pool.parallel_for_range(total_groups, 1, [&](uint64_t gb, uint64_t ge, uint32_t) {
             eval_panel_range_batched(ops, packed_w, act, out, cols, rows, gb, ge);
@@ -2802,9 +2802,9 @@ void dispatch_rowpanel8_multi(const RowPanel8Ops& ops, ComputePool& pool,
     };
 
     if (act.n_tokens >= 16 || (ops.pq2pl && act.n_tokens > 1)) {
-        pool.parallel_for_dynamic(total_groups, 8, dispatch, act.n_tokens >= 16, 2, 48);
+        pool.parallel_for_dynamic(total_groups, 8, dispatch, act.n_tokens >= 16 || pool.decode_ecores(), 2, 48);
     } else if (act.n_tokens == 1 && total_groups >= 64) {
-        pool.parallel_for_dynamic(total_groups, 16, dispatch, false, 4, 32);
+        pool.parallel_for_dynamic(total_groups, 16, dispatch, pool.decode_ecores(), 4, 32);
     } else {
         pool.parallel_for_range(total_groups, 1, dispatch);
     }
@@ -2985,7 +2985,7 @@ void dispatch_ffn_swiglu(const RowPanel8Ops& ops, ComputePool& pool,
         }
     };
     if (M >= 16 || ops.pq2pl) {
-        pool.parallel_for_dynamic(total_groups, 4, ffn_dispatch, M >= 16, 2, 48);
+        pool.parallel_for_dynamic(total_groups, 4, ffn_dispatch, M >= 16 || pool.decode_ecores(), 2, 48);
     } else {
         pool.parallel_for_range(total_groups, 1, ffn_dispatch);
     }
@@ -3174,7 +3174,7 @@ void ffn_swiglu_q8_0_packed_to_q8(const JitKernels& jk, ComputePool& pool,
         }
     };
     if (full_panels >= 64) {
-        pool.parallel_for_dynamic(full_panels, 16, work, false, 4, 32);
+        pool.parallel_for_dynamic(full_panels, 16, work, pool.decode_ecores(), 4, 32);
     } else {
         pool.parallel_for_range(full_panels, 4, work);
     }

@@ -192,7 +192,12 @@ void nvfp4_eval_panel_range(const JitKernels& jk, const uint8_t* packed_w, const
                 }
             }
             for (size_t t = t_rem; t < te; ++t) {
-                // Legacy GEMV sums even/odd subblocks separately. Keep batched tails in
+                if (n_tri == 0) { // no triplets in this block (decode, M <= 2): the JIT GEMV, as before
+                    jk.gemv_nvfp4_panel8(wp, act.qs.data() + t * cols, act.dx.data() + t * x_n_kb,
+                                         lut, out + t * rows + g * 8, n_kb);
+                    continue;
+                }
+                // Legacy GEMV sums even/odd subblocks separately. Keep tails after triplets in
                 // the reference FMA order, matching the triplet GEMM above.
                 for (size_t l = 0; l < 8; ++l) {
                     out[t * rows + g * 8 + l] = dot_nvfp4_blocks_scalar(

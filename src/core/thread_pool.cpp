@@ -3,6 +3,7 @@
 #include "platform/os.hpp"
 #include <immintrin.h>
 #include <algorithm>
+#include <cstdlib>
 #include <map>
 #include <cstring>
 
@@ -247,6 +248,8 @@ Result<void> ComputePool::init(uint32_t thread_count, PowerProfile profile, bool
     }
 
     const auto topo = probe_cpu_topology();
+    decode_ecores_ = topo.p_core_count <= 4;
+    if (const char* ev = std::getenv("RI_DECODE_ECORES"); ev && (ev[0] == '0' || ev[0] == '1')) decode_ecores_ = ev[0] == '1';
     uint32_t default_threads = topo.p_core_count > 0 ? topo.p_core_count : (std::max)(1u, topo.total_logical);
     num_threads_ = thread_count > 0 ? thread_count : default_threads;
     if (num_threads_ == 0) num_threads_ = 1;

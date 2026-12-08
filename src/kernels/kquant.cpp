@@ -442,7 +442,7 @@ void matmul_kq_packed(ComputePool& pool, const JitKernels& jk, const uint8_t* pa
             }
         }
     };
-    if (panels >= 64 && pool.num_threads() > 1) pool.parallel_for_dynamic(panels, 8, work, M >= 16, 2, 32);
+    if (panels >= 64 && pool.num_threads() > 1) pool.parallel_for_dynamic(panels, 8, work, M >= 16 || pool.decode_ecores(), 2, 32);
     else pool.parallel_for_range(panels, 1, work);
 }
 
@@ -485,7 +485,7 @@ void matmul_kq_multi(ComputePool& pool, const JitKernels& jk, const KqTarget* tg
         }
     };
     const uint64_t total = prefix[n_targets];
-    if (total >= 64 && pool.num_threads() > 1) pool.parallel_for_dynamic(total, 4, work, max_M >= 16, 2, 32);
+    if (total >= 64 && pool.num_threads() > 1) pool.parallel_for_dynamic(total, 4, work, max_M >= 16 || pool.decode_ecores(), 2, 32);
     else pool.parallel_for_range(total, 1, work);
 }
 

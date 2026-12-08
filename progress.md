@@ -620,3 +620,18 @@ Hardware under test: **NVIDIA GeForce RTX 4050 Laptop GPU** (`sm_89`, 20 SMs, `6
   - Alternating 3-run speed tables for `Qwen3.5-0.8B`, `Qwen3.5-4B`, and `Ternary-Bonsai-2.5-27B` vs `llama.cpp` / PrismML not logged in this session.
   - **Item 5b (`Inkling-2-Mini-UD-Q4_K_M`)** and **Item 5c (`Qwen3.6-35B-A3B-UD-Q4_K_M`)** CUDA paths, `Test T` (`test_slice3_kernels`), and benchmarks not started.
   - Final 8-suite verification (`test_slice1`, `test_slice2_kernels`, `test_slice2`, `test_slice3_kernels`, `test_slice3 --real`, `test_inkling2`, `test_slice4`, `test_cuda`) not re-run after the final edit.
+
+### 2026-12-08 — PR #1 (RTX 4050 6 GB, Parthm07) reviewed and merged
+
+Merged `nvidia-6gb-peak` into main on top of the web-UI work. Review checks:
+- The embedded PTX (`kernels_ptx.inc`, ~66k lines) was regenerated from the PR's `.cu` sources with NVRTC 12.9.86 and is byte-identical to the committed file. Some kernels spill 8-40 bytes on some targets (ptxas report); correctness unaffected.
+- Conflicts: the PR fixed the same NVFP4 6-token tile bug as main (77180d7); kept main's comments, kept the PR's extra NVFP4 test cases and its generator guard.
+- No NVIDIA GPU on the reviewer's machine: the CUDA paths are covered by the PR author's RTX 4050 results above and `test_cuda` here runs its CPU emulation checks and skips the device part.
+
+Two CPU regressions found on the i5-13420H (4P+4E) and fixed before merging (Inkling-2-Mini, `--gpu off`, alternating runs vs main):
+- `nvfp4_eval_panel_range`: the PR's scalar "reference FMA order" tail also caught every M=1 decode token (no triplets, so the whole block was "tail"), replacing the JIT GEMV with a scalar loop. Now the scalar order is used only for tails after triplets; blocks without triplets use the JIT GEMV as before. All NVFP4 tests (incl. the PR's new batch cases) still pass exactly.
+- The PR turned E-cores off for M < 16 matmuls (measured faster on the author's 6P+4E). On 4P+4E it cost decode: Inkling tg32 7.2-7.8 vs 8.2-8.4 t/s. Now topology-based: `ComputePool::decode_ecores()` = P-cores <= 4 (overridable with `RI_DECODE_ECORES=0/1`).
+
+After both fixes (same machine, alternating): Inkling tg32 8.67-8.79 (merged) vs 8.27-8.86 t/s (main); pp64 40.4 vs 40.2 t/s mean over 6+6 runs. Qwen3-0.6B, Qwen3.5-4B, Qwen3-8B, Bonsai PQ2 and Qwen3-30B-A3B showed no regression (Qwen3-30B decode is too noisy here to resolve small differences). All 7 suites + `test_cuda` pass on Windows and Linux.
+
+Still open from the PR's own list: re-run of the last MoE SLRU admit-bar edit (`f >= 8`) on hardware, 3-run speed tables for Qwen3.5 / Bonsai / Qwen3-30B on the GPU, Inkling and Qwen3.6 CUDA paths.

@@ -62,6 +62,11 @@ public:
 
     uint32_t hybrid_total_threads() const { return num_threads_ + static_cast<uint32_t>(e_workers_.size()); }
 
+    // Whether E-cores help small-batch (M < 16, i.e. decode) matmuls. Measured: with 4 P-cores (i5-13420H) they
+    // raise memory-bound decode (Inkling-2-Mini tg32 ~8.3 vs ~7.5 t/s without); with 6 P-cores (i5-13450HX, PR #1)
+    // the P-cores alone did better. RI_DECODE_ECORES=0/1 overrides.
+    bool decode_ecores() const { return decode_ecores_; }
+
     // Temporarily recruits hybrid E-cores for parallel_for_range & warms spin windows during batched M>=2 passes.
     void set_batch_boost(bool enable);
 
@@ -100,6 +105,7 @@ private:
     uint32_t active_threads_ = 1;
     PowerProfile profile_ = PowerProfile::Balanced;
     bool batch_boost_ = false;
+    bool decode_ecores_ = true;
     std::vector<std::thread> workers_;
     std::vector<std::thread> e_workers_;
     uint64_t qpc_freq_ = 10000000ull;
