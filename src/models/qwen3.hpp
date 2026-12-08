@@ -110,7 +110,7 @@ public:
                                           bool speculate = false,
                                           const std::function<void(int32_t)>& on_token = nullptr);
 
-    const float* logits() const { return logits_buf_.data(); }
+    const float* logits() const;
     uint32_t sample_greedy() const;
 
     const Qwen3Config&    config() const { return cfg_; }
@@ -158,6 +158,9 @@ private:
     bool           cuda_dec_tried_ = false;
     uint32_t       host_kv_valid_ = 0;
     uint32_t       dev_kv_valid_ = 0;
+    mutable bool   cuda_logits_stale_ = false;
+    uint32_t       cuda_argmax_ = 0;
+    bool           cuda_argmax_valid_ = false;
 
     Arena          weights_arena_{};
     Arena          kv_arena_{};

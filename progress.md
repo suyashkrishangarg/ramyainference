@@ -418,3 +418,205 @@ Whole-model GPU decode for dense Qwen3 (`src/gpu_cuda/cuda_decoder.*`, `kernels/
 Our second run followed llama.cpp, which had taken over the page cache. Our earlier prefill numbers (pp64 ~35 t/s) were measured with the broken 6-token tile, but the fixed kernel is as fast.
 
 Also new: `ramyainfer tokenize -m <model> -p "text"`, which prints token ids like llama-tokenize. Our Inkling tokenization matches llama-tokenize exactly on the prompts above.
+
+
+### 2026-12-02 — RTX 4050 Laptop continuation: make NVFP4 parity failures actionable
+
+Hardware: Core i5-13450HX (6P+4E, 16 threads), 16 GB RAM, RTX 4050 Laptop (sm_89, 6141 MiB), NVIDIA driver 610.74. Native MSVC 19.44 / Windows SDK 10.0.26100, Release build with two compiler jobs. Driver and system settings unchanged.
+
+- Reproduced the upstream NVFP4 bug: direct row-lane batches M=6/7/13 printed large mismatches but returned exit 0 because the test continued after a mismatch. Example: cols=64, rows=8, M=6, VNNI, one thread produced -478.892365 instead of 80.0734711.
+- Strengthened the existing comparison to fail, without changing its tolerance. Added batch cases 4/8/10/11 and `test_slice3_kernels --nvfp4-only` for a focused reproduction. Confirmed that the strengthened test exits 1 before the implementation fix.
+- Root cause: NT=6 places temporary registers in YMM13/14/15, overlapping the constant LUT/mask/ones. Cap row-lane NVFP4 tiles at five tokens and reject invalid generator tile sizes. Larger batches use successive valid tiles.
+- The expanded legacy-layout test also exposed batch-tail GEMV accumulation-order drift (M=10, cols=1152, rows=24: 4.86749268 vs 4.86756611). Evaluate those legacy tails in the scalar reference FMA order. This is a correctness fallback, not a claimed performance optimization; its legacy-tail performance impact has not been separately benchmarked.
+- Validation: all eight executed suites exited 0 in the isolated test workspace: test_slice1, test_slice2_kernels, test_slice2, test_slice3_kernels, test_slice3, test_inkling2, test_slice4, test_cuda. The full NVFP4 sweep passed without mismatch messages across VNNI/AVX2/scalar and one/four threads. test_slice1's 1,000 synthetic pack-abort recovery trials passed. test_cuda [1]-[4] passed; the 42-step Qwen3-0.6B GPU check had 100% greedy agreement, mean/worst relative logit error 0.0145/0.0307.
+- Explicit coverage limits: the K-quant real-model and Inkling tokenizer checks were skipped because their model files are absent; test_slice3 skipped its Qwen3.5-0.8B real-model check; `test_slice3 --real` was not run. These are not reported as completed coverage. CUDA source/PTX were unchanged.
+- Next selected target: Qwen3-8B Q4_K_M from unsloth/Qwen3-8B-GGUF, revision a6adef130ffb23ddaf1a62fec9dced968c9bc482, 5,027,784,512 bytes, SHA-256 120307ba529eb2439d6c430d94104dabd578497bc7bfe7e322b5d9933b449bd4. Download/verification is pending. Source inspection shows Q4_K/Q5_K/Q6_K still use CPU `matmul_kq_packed`; `--gpu cuda` does not imply full GPU decode for this quantization. No larger-model speed or quality claim has been made.
+
+
+### 2026-12-02 — Existing Ollama Qwen3-8B Q4_K_M: F16 value projections and bounded baseline
+
+Used the user's existing Ollama `qwen3:8b` GGUF read-only, not the pending Unsloth download. File: 5,225,374,496 bytes, SHA-256 a3de86cd1c132c822487ededd47a324c50491393e6565cd14bafa40d0b8e686f. Metadata: qwen3, 36 layers, E=4096, FF=12288, 32 query / 8 KV heads, head_dim=128, general.file_type=15 (Q4_K_M). Tensor types: 199 Q4_K, 19 Q6_K, 36 F16 attention V projections, 145 F32. Created a separate 5,317,578,752-byte sidecar on D:, source hash verified; original Ollama files untouched.
+
+Correctness blocker fixed: generic quantized dispatch had no F16 case and silently left V projections uncomputed. The unchanged decoder emitted repetitive gibberish for an arithmetic prompt. Added F16 RowPanel8 x unquantized F32 activations and integrated it into attention V, including KV-only execution. The same prompt now answers `2 + 2 equals 4.`, matching llama.cpp. Other unsupported F16 locations return a load error. No weight re-encoding, CUDA edits, or driver changes.
+
+Validation: 120 primitive cases (K=1/13/64/257, rows=1/7/8/13/24, M=1/3/8, threads=1/4) are bit-exact against an independent sequential-FMA reference. Added optional `RI_QWEN3_F16_MODEL=<sidecar> test_slice3 --f16-model-only`; the actual 8B regression passed in bounded STREAM_IORING mode. All eight standard suites were rerun and exited 0. Missing Qwen3.5/Inkling checks remain explicit skips, and `test_slice3 --real` remains unrun. The optional 8B check ran separately; it is a regression smoke, not a general quality evaluation. Linux was not rebuilt.
+
+Memory finding: an initial HYBRID_MAP CPU smoke briefly sampled only 0.088 GiB available RAM. It exited without a reported crash but is not the selected practical configuration. Later runs used STREAM_IORING for ramyainfer and `--load-mode none` for llama.cpp. Default mmap loading of llama.cpp also caused a brief low-RAM sample; disabling it avoided that in selected trials. Guards stop sustained low RAM, GPU temperature >=85 C, GPU free memory <256 MiB, or per-command timeout. These are experiment limits, not hardware safety certification. CPU temperature telemetry remains unavailable.
+
+Three alternating pairs, same original model / verified sidecar, pp64/tg32, depth 0, six CPU threads. Each command used r=1; mean and sample standard deviation are over three independent runs. These bounded trials replace pp512/tg128 for this stage and do not establish long-context or all-model results.
+
+| Engine / placement | pp64 tokens/s, mean +/- sample SD | tg32 tokens/s, mean +/- sample SD |
+|---|---:|---:|
+| ramyainfer --gpu off --mem-mode stream --ctx 512 | 20.94 +/- 0.74 | 0.963 +/- 0.031 |
+| llama-bench b12926, -ngl 28 --load-mode none -b 64 -ub 64 | 405.09 +/- 3.32 | 16.53 +/- 0.52 |
+
+Raw tg32: ramyainfer [0.93, 0.97, 0.99]; llama.cpp [16.240372, 16.214521, 17.135274]. Minimum sampled available RAM: 1.732 GiB (ramyainfer), 2.764 GiB (llama.cpp). Minimum sampled free VRAM for llama.cpp: 800 MiB. Maximum sampled GPU temperature: 49 C. Sampling cannot exclude transients between observations. No selected benchmark hit a resource guard.
+
+llama.cpp wins this practical baseline. This is not a pure CPU comparison, exhaustive tuning of its best settings, or evidence of reaching a physical ceiling. Q4_K/Q5_K/Q6_K operations still use CPU kernels in ramyainference, so GPU K-quant kernels and layer placement remain future work. Do not claim all models are optimized or enable automatic whole-model Q4_K_M GPU decode.
+
+
+### 2026-12-02 — Opt-in CUDA Q4_K / Q5_K / Q6_K matrix offload
+
+Implemented packed RowPanel8 K-quant x Q8_K activations on CUDA, using integer dp4a and the CPU reference's superblock FMA order. Q4_K, Q5_K and Q6_K compile as separate kernels. No weight re-encoding. Dense Qwen3 with explicit `--gpu cuda --mem-mode hybrid` admits immutable matrices into a bounded resident cache; matrices that do not fit remain on the CPU. Streaming and RAM-only modes, automatic GPU mode, MoE and hybrid architectures retain their existing K-quant dispatch. The LM head is admitted first. F16 value projections, attention and KV operations still run on the CPU. This is partial matrix offload, not whole-model device decode.
+
+Default resident limit is 3072 MiB; process-local RI_CUDA_KQ_CACHE_MB accepts 128..4096 MiB, further clamped by the backend free-memory reserve. Selected repeated benchmarks used 3584 MiB (3581 MiB actual resident weights). An initial unconstrained trial admitted about 4442 MiB and sampled only 226 MiB available RAM, motivating the cap. Read-only mapped host pages are released from this process's working set after synchronized uploads on Windows, using VirtualUnlock; mappings/file contents remain intact for CPU fallback. No global working-set or OS changes. Runtime allocation/dispatch errors fall back to CPU. Memory limits cannot reserve resources against other applications.
+
+Build tooling: NVRTC/NVCC Python wheels 12.9.86 were installed only in the existing project-local _venv. gen_cuda_ptx.py preloads the wheel's builtins DLL and includes the shared indexing header; it now prints both ptxas output streams. Regenerated embedded PTX accompanies the CUDA/header sources. The three new kernels assemble for sm_75/80/86/89/90/120 with zero stack frame and zero spills. Hardware execution was on sm_89 only. Linux was not rebuilt; Compute Sanitizer was unavailable. Driver remains 610.74; no power, clock, voltage, registry, firmware or OS changes.
+
+Correctness: CPU indexing/reduction emulation ran before GPU execution, using an independent existing K-quant packer/reference. Twenty-four fixtures span all three formats, M=1/2/3/7/8/9/17/65, N=8/24/40/72 and K=256/512/768/1280, including zero activations and inactive warp tails. All 48 cached/uncached GPU comparisons were bit-exact. Partial eight-row panels and empty batches are rejected. The optional real-model regression (RI_QWEN3_KQUANT_MODEL, --kquant-model-only) compares five full logit vectors after a 24-token prompt plus four teacher-forced decode steps. The existing Ollama Qwen3-8B Q4_K_M matched bit-exactly, with 875 CUDA dispatches. This is bounded regression coverage, not a general quality evaluation.
+
+Three alternating pairs on the same 8B original GGUF / verified packed sidecar, six threads, pp64/tg32, r=1 per command, depth 0, ramy ctx512. llama.cpp b12926 uses 28 GPU layers, load-mode none, b64/ub64. Mean +/- sample SD across three runs:
+
+| Engine | pp64 tokens/s | tg32 tokens/s |
+|---|---:|---:|
+| ramy_cuda | 27.73 +/- 1.48 | 6.73 +/- 0.47 |
+| llama_28gpu | 397.13 +/- 18.83 | 16.10 +/- 1.18 |
+
+Raw ramy generation rates: 6.71, 6.28, 7.21 tokens/s. Previous CPU streaming baseline: 0.963 +/- 0.031 tokens/s; the placement differs, so this is a practical end-to-end improvement rather than a controlled kernel-only speedup. The first generic-format CUDA attempt averaged 4.80 +/- 1.74 tokens/s; separate-format kernels were retained after the repeated improvement. Across selected benchmark pairs, minimum available RAM was 2.832 GiB (ramy alone: 3.348 GiB), minimum free VRAM 710 MiB (ramy alone: 844 MiB), maximum GPU temperature 53 C. No guard fired. CPU temperature telemetry is unavailable and sampling cannot exclude transients. The real-model CPU/GPU parity check loads both engines successively and uses more RAM than these speed trials.
+
+llama.cpp remains substantially faster. These results neither establish a hardware ceiling nor validate long contexts or all models. Remaining work includes faster K-quant kernels and reducing CPU/GPU transfers and CPU fallback work.
+
+
+Final validation: all eight standard suites exited 0 after the final build. Optional Qwen3.5 / Inkling / F16 / K-quant model checks reported absent fixtures or unset environment variables explicitly; test_slice3 --real was not run. The actual 8B K-quant parity check ran separately with the default 3072 MiB cache and passed with zero logit error. An attempted final repetition with the experimental 3584 MiB cache stopped at the external monitor's free-VRAM guard (189 MiB free; higher background VRAM use than the earlier successful trials). This was a stopped run, not a correctness pass. The conservative default was retained. See optional model environment variables in the tests to reproduce.
+
+
+Additional final comparison at the conservative default 3072 MiB cache (same three alternating pairs and benchmark arguments):
+
+| Engine | pp64 tokens/s | tg32 tokens/s |
+|---|---:|---:|
+| ramy_cuda | 26.62 +/- 7.49 | 4.05 +/- 0.94 |
+| llama_28gpu | 390.38 +/- 17.63 | 16.17 +/- 0.76 |
+
+Default-cache trial telemetry: minimum available RAM 2.285 GiB, minimum free VRAM 470 MiB, maximum GPU temperature 54 C. No guard fired.
+
+
+### 2026-12-02 — Item 1: Validated & enabled whole-model CUDA decode in `--gpu auto`, batched verify `M=1..8`, achievable VRAM BW & profiling
+
+Machine: Windows 11 Build 26300 (AC power, Balanced plan), Intel Core i5-13450HX (6P+4E, AVX-VNNI), 15.71 GiB DDR5 (~33.0 GB/s GEMV read), NVIDIA GeForce RTX 4050 Laptop GPU (`sm_89`, 20 SMs, 6140 MiB VRAM, ~192 GB/s theoretical at 8001 MHz 96-bit DDR; boosts to 8201 MHz / 2730 MHz under load, 105 W cap, driver 610.74 / CUDA 13.3). PTX compiled with project-local `_venv` NVRTC/ptxas 12.9.86 (`0` stack/spill across `sm_75..sm_120`).
+
+Changes:
+- Added `bw_read_u4` / `bw_copy_u4` DRAM bandwidth ceiling kernels (`src/gpu_cuda/kernels/matmul.cu`) and `128 MiB` roofline probe in `tests/test_cuda.cpp` [3].
+- Added `RI_CUDA_PROFILE=1` per-kernel-class CUDA event breakdown in `CudaDenseDecoder` (`src/gpu_cuda/cuda_decoder.{hpp,cpp}`).
+- Added `blockIdx.y` batch support (`M = 1..8`) across all `decode.cu` kernels (`rmsnorm_f32`, `add_rmsnorm_f32`, `qk_norm_rope_kv`, `attn_decode_impl` using stride `(n_head + 2 * n_kv) * hd` in `qkv_`, and `swiglu_f32`) plus `CudaDenseDecoder::step_batch` (up to `kMaxBatch = 8`, 24 graph slots, two-launch `gemv` for `M = 5..8`).
+- Enabled whole-model CUDA decode in `--gpu auto` (`Qwen3Model::cuda_decode_ready()`), eagerly initialized in `Qwen3Model::load()` so prefill reuses resident external weights, routing decode, speculative verify, and short batches `< 32` tokens through `step_batch` cleanly without KV roundtrips; reset KV validity counters in `reset_kv()`.
+
+Verification:
+- `test_cuda` [0b] CPU index emulation for batched `decode.cu`: PASS.
+- `test_cuda` [2b] `decode.cu` (`M=5`) & `q8p8_gemv` (`M=4`) vs `M=1`: bit-identical (`memcmp == 0`) PASS.
+- `test_cuda` [3] Achievable VRAM BW (128 MiB): read `181.6 GB/s` (95% of 192 GB/s), copy `167.9 GB/s` (87%); cached `q8p8_gemv` `14336x4096`: M=1 `0.380 ms -> 164 GB/s` (90% of achievable read), M=4 `0.391 ms -> 160 GB/s`.
+- `test_cuda` [4] `Qwen3-0.6B-Q8_0` 43-step GPU vs CPU parity: `100.0%` greedy agreement, logit rel err mean `0.0174` / worst `0.0365`; `M=4`/`M=5` verify logits bit-identical (`memcmp == 0`) to `M=1`; GPU `SuffixDecoding` `speculate=ON === OFF` bit-identical.
+- All 8 test suites (`test_slice1`, `test_slice2_kernels`, `test_slice2`, `test_slice3_kernels`, `test_slice3` incl. Test 1c, `test_inkling2`, `test_slice4`, `test_cuda`) exited 0 in `--gpu auto` (`test_slice2` [1] 60/60 exact match vs `llama-completion`, [2] `Prefill(9/16) max_diff = 0.000e+00`, [3] SuffixDecoding `204.8 -> 299.6 t/s`, 1.46x).
+
+Alternating 3-run benchmarks on `Qwen3-0.6B-Q8_0` (`-p 512 -n 128 -r 3`, `llama-bench` b12926 `a14280f11`):
+
+| Condition / Engine | pp512 (t/s) | tg128 (t/s) |
+|---|---:|---:|
+| `d=0`, `ramyainfer --gpu auto` | `545.38 ± 6.22` | `217.01 ± 4.50` (`4.61 ms/tok`) |
+| `d=0`, `llama-bench -ngl 99` | `16182.72 ± 1479.60` | `215.39 ± 1.26` |
+| `d=0`, `ramyainfer --gpu off` (pure CPU) | `548.37 ± 5.83` | `26.80 ± 0.66` |
+| `d=0`, `llama-bench -ngl 0 -dev none` (pure CPU) | `323.12 ± 3.96` | `43.53 ± 0.64` |
+| `d=4096`, `ramyainfer --gpu auto --ctx 8192` | `195.02 ± 9.24` | `120.42 ± 1.27` (`8.30 ms/tok`) |
+| `d=4096`, `llama-bench -ngl 99 -d 4096` | `11787.95 ± 446.84` | `134.72 ± 1.89` |
+
+`RI_CUDA_PROFILE=1` non-graphed decode breakdown (`d=0` `8.019 ms/tok`, `d=4096` `9.130 ms/tok`):
+- `d=0`: `qkv=1.113 | qk_rope=0.232 | attn=0.513 | o=1.099 | gu=1.740 | swiglu=0.160 | down=0.707 | rms=1.212 | lm=0.895 | xfer=0.232 ms`.
+- `d=4096`: `attn=3.308 ms` (16 threadblocks on 20 SMs, scalar BF16 loads) dominates the `+3.69 ms` graph delta vs `d=0`.
+
+### 2026-12-03 — Item 2: Q8_0 CUDA decode tuning (GPU argmax, cooperative GEMV, GQA Split-K Flash-Decoding, vectorized RMSNorm)
+
+Kept changes (`src/gpu_cuda/{kernels/matmul.cu,kernels/decode.cu,kernels_ptx.inc,cuda_decoder.hpp,cuda_decoder.cpp}`, `src/models/qwen3.{hpp,cpp}`, `tests/test_cuda.cpp`):
+- **2B GPU 2-stage argmax + lazy logits download (`argmax_stage1`, `argmax_stage2`, `Qwen3Model::logits()`):** computes exact smallest-index greedy argmax on GPU and transfers 4 B instead of `vocab * 4` B (608 KB) over PCIe per token. `d=0` `217.01 -> 225.92 ± 3.59 t/s`.
+- **2D Cooperative 4-warps-per-panel GEMV (`q8p8_gemv_coop1` 40 regs / `128 B` smem, `q8p8_gemv_coop4` 96 regs / `512 B` smem):** splits K-blocks across 4 warps when `panels <= 2048 && k >= 128`, raising narrow-projection occupancy 4x on `qkv`, `o`, `gate_up`, `down`. `d=0` `225.92 -> 234.65 ± 2.19 t/s`.
+- **2F Dual-regime attention (`load_bf_vec<D>` + `attn_gqa{2,4}_split_hd{64,128,256}` + `attn_combine`, `kAttnSplits = 5`, `kLongCtxThresh = 1024`):** short contexts (`<1024`) avoid combine overhead; long contexts load K/V once per GQA group (`40` blocks = `2.0 blocks/SM` on 20 SMs) using 64/128-bit coalesced BF16 loads. `d=0` `239.92 ± 1.88 t/s`, `d=4096` `120.42 -> 127.91 t/s`.
+- **2I Vectorized `float4` register-cached RMSNorm / AddRMSNorm + 2-barrier `block_sum` + `rsqrtf`:** launches `256` threads (`8` warps) when `E % 4 == 0`, eliminating the second global read of `x`/`hidden` and 1 barrier per norm (`57` calls/tok). `RI_CUDA_PROFILE=1` `rms`: `0.768 ms -> 0.530 ms` (`-31%`).
+- **2J Split-K attention deferred V load (`attn_gqa_split_impl`):** computes all `G` query dot products before loading `vv0/vv1`, overlapping `__expf` SFU latency with V fetch and reducing `attn_gqa2_split_hd128` from 54 to 49 regs (`attn_gqa2_split_hd256`: `88 -> 73` regs, `0` stack/spill across all targets). `attn` in `RI_CUDA_PROFILE=1` `d=4096`: `2.990 -> 2.819 ms` (`471.6 MB -> 167.3 GB/s`, `92%` of achievable DRAM read ceiling); warm 3-run alternating `d=4096` hit `131.39 ± 1.51 t/s` (`[132.81, 131.56, 129.80]`).
+
+Negative / reverted experiments (not kept):
+- **2A** `M=1` `q8p8_gemv1` (2 warps/block, 40 regs) across all layers (before 2D): `218.82 ± 2.00 t/s` vs `217.01` baseline — within noise; reverted.
+- **2C** Naive per-Q-head Split-K (`attn_split_hd*`): `attn=3.401 ms` vs `3.308 ms` at `d=4096` (loaded GQA=2 KV twice + combine cost); reverted.
+- **2E** Fused Q8 activation quantization + `__dp4a`: `184.7 t/s` vs `229.7 t/s` (`test_cuda [4]`): slower on `sm_89` because FP32 executes on both 64-core partitions whereas INT32/DP4A uses half, plus per-block scale loads/muls, and `attn_decode_q8` exceeded `1e-2f` tolerance on one test vector; reverted.
+- **2G** Fused SwiGLU inside `q8p8_gemv_coop{1,4}_swiglu`: `d=0` dropped `239.92 -> 234.78 ± 2.08 t/s` (recomputed `expf`+div `N/8 = 128x` on SFU instead of 12 KB `mid_` in L2); reverted.
+- **2H** Dedicated 40-reg `M=1` `q8p8_gemv1` only for `panels > 2048` (`lm_head`): `d=0` `228.18 ± 8.61 t/s` (alternating `234.31 t/s`) vs `239.92 t/s` (already hitting `95-99%` of achievable read BW on `lm_head` with `q8p8_gemv`); reverted.
+- `kAttnSplits = 10` (`80 blocks`) vs `5`: `127.03 t/s` vs `128.93 t/s` at `d=4096`; kept `5`.
+- **2K** `SPLIT_WARPS = 16` (`512` threads/block, `64` regs): `129.67 ± 2.38 t/s` vs `131.39 t/s` at `d=4096`; reverted to `8`.
+- **2L** `__sincosf` in `qk_norm_rope_kv`: `128.61 t/s` (`d=4096`) / `231.28 t/s` (`d=0`) vs `131.39` / `237.93`; reverted to `sincosf`.
+
+Final Item 2 verification (`0` failures across all 8 test suites: `test_slice1`, `test_slice2_kernels`, `test_slice2` [3] `230.1 -> 330.5 t/s` 1.44x, `test_slice3_kernels`, `test_slice3`, `test_inkling2`, `test_slice4`, `test_cuda` `[0b]..[0f]` CPU emulations + GPU checks + `[4]` `100.0%` greedy parity):
+- Achievable VRAM BW (`test_cuda [3]`, 128 MiB): read `181.3 GB/s` (94% of 192 GB/s), copy `166.8 GB/s`; `14336x4096` `M=1` kernel `0.366 ms` (`171 GB/s`, 89% of 192 / 94% of achievable).
+- Alternating 3-run `Qwen3-0.6B-Q8_0` (`-p 512 -n 128 -r 1 x3`, `llama-bench` b12926 `a14280f11`, GPU `49->55 C`, `2730/8201 MHz`):
+
+| Condition / Engine | pp512 (t/s) | tg128 (t/s) |
+|---|---:|---:|
+| `d=0`, `ramyainfer --gpu auto` | `515.14 ± 30.69` | `231.26 ± 5.90` (`[236.87, 225.10, 231.82]`, `4.32 ms/tok`) |
+| `d=0`, `llama-bench -ngl 99` | `18435.08 ± 680.02` | `213.77 ± 2.55` (`[212.70, 211.94, 216.68]`) |
+| `d=4096`, `ramyainfer --gpu auto --ctx 8192` | `189.78 ± 16.23` | `127.87 ± 4.24` (`[129.18, 123.12, 131.31]`, `7.82 ms/tok`) |
+| `d=4096`, `llama-bench -ngl 99 -d 4096` | `11837.64 ± 73.85` | `135.70 ± 1.07` (`[135.44, 136.88, 134.79]`) |
+
+Summary: `d=0` beats `llama-bench` by `+8.2%` (warm peak runs `237.93 ± 6.17 t/s`, up to `244.66 t/s`, reaching ~88–91% of achievable DRAM BW including KV). `d=4096` closed 82% of the gap (`120.42 -> 127.87..131.39 t/s` vs `llama-bench` `135.70 t/s`); remaining gap at `d=4096` is 128-panel (`o`/`down`) 7th-wave tail across 20 SMs plus prior 2.8s CPU `pp512` heating the shared TDP package (moving `pp512` onto GPU in Item 6 will eliminate that thermal headwind).
+
+
+### 2026-12-03 — Item 3: Whole-model & prefix CUDA decode + Tensor-Core prefill for `Qwen3-8B-Q4_K_M`
+
+- **Whole-model & prefix K-quant parity fixed (`src/gpu_cuda/kernels/decode.cu`, `src/gpu_cuda/cuda_decoder.{hpp,cpp}`, `tests/test_cuda.cpp`):**
+  - Root cause of initial `[KQ dec]` (`1/5` greedy) mismatch: unfused `!L.qkv_fused` & `!L.gu_fused` layers wrote batched `K/V` and `Up` rows directly over token rows `1+` of `Q` and `Gate` during `M > 1` `step_prefix`. Fixed with `pack_qkv_rows`, `swiglu_split_f32`, and zero-extra-VRAM `qkv_tmp_ = gu_` alias when `2*F >= q_dim + 2*kv_dim`.
+  - `[KQ]` `48/48` shapes `relative_error=0` (`memcmp == 0`), `[KQ model]` `max_abs_error=0` (`820` dispatches), `[KQ dec]` `5/5` greedy (`logit rel err mean 0.0328 worst 0.0359`, `891` dispatches, `4575 MiB` VRAM).
+- **Kept decode optimizations (`Qwen3-8B-Q4_K_M` `tg128`: `35.19 ± 0.07` baseline -> `36.11 ± 0.47 t/s`, `[35.6, 36.2, 36.5]`):**
+  - **3B:** raised `kq_coop1` threshold `2048 -> 4096` panels (`gate_up` `3072` panels uses `coop1`, `tg128` `35.19 -> 35.66 t/s`).
+  - **3C:** fused `rmsnorm_q8k_f32`, `add_rmsnorm_q8k_f32`, and `swiglu_q8k_f32`, eliminating `109/145` per-token `quantize_q8k_f32` launches.
+  - **3M (`kq_coop8`):** 8-warp cooperative K-quant GEMV for `panels <= 512 && K >= 2048` (`L.o`, `L.down`), halving the `512`-panel tail wave on 20 SMs (`RI_CUDA_PROFILE=1` `o`: `2.367 -> 2.248 ms`, `down`: `7.422 -> 7.297 ms`).
+  - **3O (`kq_gemv_qkv_coop1` + hoisted `dd`/`dm` + `#pragma unroll 2`):** single fused dispatch for mixed-type unfused K-quant `Q/K/V` (`768` panels in 1 launch instead of 3 sequential launches with half-empty `128`-panel `K`/`V` waves, `dispatches: 927 -> 891`), hoisting `dd`/`dm` loads and unrolling superblocks by 2 (`Qwen3-0.6B [4]` `173 -> 180.5 tok/s`).
+- **Kept prefill optimizations (`pp512`: `120.45 ± 0.86` -> `1014.71 ± 4.04 t/s` [`8.4x`]; `--ctx 4096` `33/36`: `105.59` -> `410.69 ± 1.77 t/s` [`3.9x`]):**
+  - Added `src/gpu_cuda/kernels/matmul_sm80.cu` (`q4k_gemm_tc`, `q5k_gemm_tc`, `q6k_gemm_tc`, `compute_80` via `scripts/gen_cuda_ptx.py`, keeping `sm_75` `dp4a` fallback in `matmul.cu`) using `mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32`, XOR-swizzled `Xs_u32`, zero-shuffle `Ws_u32`, `BM=64, BN=64, TK=128`, deferred Q4_K/Q5_K min-sums (`0` spills / `79` regs on `sm_89` for `q4k`/`q5k`; `8B` stack frame / `80` regs for `q6k`; `[0i]` CPU emulation PASS, `[KQ]` `memcmp == 0`).
+  - Adaptive `max_prefill_batch` up to `256` (`src/models/qwen35.cpp`, falling back to `64` if `plan_prefix` would lose a GPU layer -> `4754 MiB`, `36/36` layers at `--ctx 1024`).
+  - Tiled causal GQA prefill attention `attn_prefill_hd{64,128,256}` (`512` threads, `16`-KV BF16 SMEM tile, `0` spills), gated to `m > kMaxBatch` (`m >= 9`) so `m = 1..8` stays bit-identical (`0.000e+00`) for `test_slice2`.
+- **Negative / reverted experiments:**
+  - **3A** bypassing `coop1` on `qkv`/`o`: `qkv` `3.395 -> 3.639 ms`, `o` `2.252 -> 2.298 ms`; reverted.
+  - `v5` SM80 register ping-pong `32x32`: `[3b] M=64` `0.785 -> 0.833 ms`, `pp512` `833.71 -> 706.95 t/s`; reverted.
+  - **3L** `__ldg` + aligned `u16` `dd`/`dm` in `kq_sb_accum`: `[3b] M=1` `0.212 -> 0.238 ms`, `tg128` `34.96` vs `35.64`; reverted.
+  - `kq_coop2` (`2` warps/panel, `2` panels/block) on `L.gu`: `35.73` vs `36.00 t/s`; reverted.
+  - **3N** `quantize_q8k_256` (`256` threads/sb) + `512t rmsnorm_q8k`: `35.48` vs `35.80 t/s`; reverted.
+  - `kq_coop16` (`512` threads/block) on `panels <= 512`: `35.71 ± 0.86` vs `36.00 t/s`; reverted.
+  - Raising `max_prefill_batch` `256 -> 512`: `+61 MiB` VRAM (`4815 MiB`) without speedup (`1008.80` vs `1014.71 t/s`); reverted to `256`.
+- **Final Item 3 verification (`0` failures across all 8 suites: `test_slice1`, `test_slice2_kernels`, `test_slice2`, `test_slice3_kernels`, `test_slice3`, `test_inkling2`, `test_slice4`, `test_cuda` w/ `Qwen3-8B-Q4_K_M.packed`; GPU `57 C`, `2715/8201 MHz`):**
+
+| Condition / Engine | pp512 (t/s) | tg128 (t/s) |
+|---|---:|---:|
+| `--ctx 1024 --gpu auto` (`36/36` GPU, `4754 MiB`) | `1014.71 ± 4.04` (`504.58 ms`) | `36.11 ± 0.47` (`[35.6, 36.2, 36.5]`, `27.69 ms/tok`) |
+| `llama-bench b12926 -ngl 99` | `2001.31 ± 89.00` | `36.65 ± 0.04` |
+| `--ctx 4096 --gpu auto` (`33/36` GPU + `3/36` CPU, `4781 MiB`) | `410.69 ± 1.77` (`1246.69 ms`) | `18.89 ± 0.61` |
+| `llama-bench b12926 -ngl 34` | `1653.72 ± 26.20` | `26.12 ± 0.20` |
+
+Note: `P_ROWPANEL8_KQ` stores `1184 B` vs GGML `1152 B` per 8-row Q4_K superblock (`+2.78%` = `~104 MB` / `~0.56 ms/tok` extra reads on `Qwen3-8B-Q4_K_M`, so `4.764 GB / 27.69 ms ≈ 172 GB/s` sustained end-to-end vs `~183–188.5 GB/s` achievable DRAM read BW).
+
+---
+
+### 2026-12-08 — Items 4B, 6, 4C & 5a (Session Wrap-Up State on `nvidia-6gb-peak`)
+
+Hardware under test: **NVIDIA GeForce RTX 4050 Laptop GPU** (`sm_89`, 20 SMs, `6141 MiB` VRAM, ~`192 GB/s` theoretical DRAM BW, PCIe Gen4 x8, driver CUDA `13.3`) + **13th Gen Intel Core i5-13450HX** (`6P+4E`, 16 logical, `AVX-VNNI`, `15.71 GiB` RAM, `28.13 GB/s` host read BW / `26.16 GB/s` 4P GEMV in `bench-hw`). Reference engine: `llama-bench` `b12926` (`a14280f11`).
+
+#### What Was Implemented & Verified
+- **Item 4B (`4dbf5ed`, `CudaQwen35Decoder` for Hybrid Gated DeltaNet + FullAttn):**
+  - Implemented `src/gpu_cuda/{kernels/qwen35.cu,qwen35_decoder.hpp,qwen35_decoder.cpp}` and wired whole-model/prefix offload in `src/models/qwen35.{hpp,cpp}` (`ssm_conv_silu_l2norm_f32`, `gdn_head_step_f32`, `gdn_gated_rmsnorm_f32`/`q8k`, `qk_norm_rope_kv_partial`, `mul_sigmoid_gate_f32`/`q8k`, CUDA graphs).
+  - Verified in `test_cuda.exe`: `[0j] Qwen3.5 index emulation: PASS`, `[2c] Qwen3.5 CUDA kernels: PASS`, `Qwen3.5-0.8B-Q8_0.packed` (`817 MiB` VRAM, 17 steps `100.0%` greedy agree, `M=5` bit-identical to `M=1`; `test_slice3` Test 1b: 64 tokens byte-identical vs `llama.cpp -ngl 99`), `Qwen3.5-0.8B-Q4_K_M.packed` (`562 MiB`, `94.1%` greedy agree), `Qwen3.5-4B-Q4_K_M.packed` (`2776 MiB`, `100.0%` greedy agree).
+- **Item 6 (`d216f67`, Int8 Tensor Core `q8p8_gemm_tc`):**
+  - Implemented `q8p8_gemm_tc` in `src/gpu_cuda/kernels/matmul_sm80.cu` (`11.08 TOPS` at `M=64`, `12.32 TOPS` at `M=256` on `14336x4096` in `test_cuda [3c]`); `[1b] q8p8_gemm_tc vs reference: PASS`; `Qwen3-0.6B-Q8_0` (`683 MiB` VRAM) 43 steps `100.0%` greedy agree, `206.5 tok/s` (`4.843 ms/tok`), `M=4/5` + `SuffixDecoding` bit-exact PASS.
+- **Item 4C (`cc99090`, Ternary `PQ2_0`, `FWHT-1024`, `pq2_gemm_tc` & Bonsai 27B Prefix Offload):**
+  - Implemented CUDA `PQ2_0` decode/batch/TC GEMM (`pq2_gemv_coop1_m1`, `pq2_gemv_coop1_mb`, `pq2_gemm_tc`), `fwht1024_q8_0`, `quantize_q8_0_f32`, `f32_p8_gemv`.
+  - Verified in `test_cuda.exe`: `[1c] PQ2_0 / F32-Panel8 / FWHT-1024 (incl. Tensor Core) vs reference: PASS`; `[3d] PQ2_0 17408x5120`: `494 GB/s | 3.72 TOPS` (`M=1`), `16.17 TOPS` (`M=256`); `[5] Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.packed` (`prefix 44/64 layers + head in VRAM`, `4781 MiB`): 17 steps `88.2%` greedy agree, mean logit rel err `0.0056`, `M=5 vs 5x M=1 max_logit_diff=0`.
+- **Item 5a (`Qwen3-30B-A3B-Q4_K_M`, MoE Trunk + VRAM SLRU Expert Cache + Batched K-quant MoE Kernels):**
+  - **CPU `M < 16` P-core routing (`src/kernels/kquant.cpp`):** switched `use_e_cores` to `M >= 16` (`max_M >= 16`). `Qwen3-30B-A3B` `--gpu off --profile` improved `tg32` `2.26 ± 0.40 -> 3.13 t/s` (`pp64`: `20.78 ± 7.15 -> 24.36 t/s`).
+  - **Baseline (`cc99090`, 3 alternating runs, `-p 64 -n 32 -r 1 x3`):** `llama-bench b12926 -ngl 99 -ot exps=CPU`: `pp64 = 3.13 ± 0.57 t/s` (`[2.77, 2.84, 3.79]`), `tg32 = 3.85 ± 0.17 t/s` (`[3.86, 4.02, 3.68]`). `ramyainfer --gpu off`: `pp64 = 20.78 ± 7.15 t/s` (`[19.84, 14.14, 28.35]`), `tg32 = 2.26 ± 0.40 t/s` (`[2.03, 2.04, 2.72]`).
+  - **Step 5.1 (negative/diagnostic finding — trunk-only VRAM offload):** offloading dense trunk (`48/48` layers, `1187 MiB` VRAM, `+220` CPU cache slots) left GPU idle >95% of decode on CPU MoE; `nvidia-smi dmon` showed WDDM downclocking `mclk/pclk` to `405 / 210 MHz` (`~9.7 GB/s`), slowing `attn+lm` to `137.8 ms/tok` (`tg32 = 2.57 t/s`, `pp64 = 29.56..32.99 t/s`).
+  - **Step 5.2 (VRAM SLRU MoE Expert Cache + Pinned Staging + Batched `M=1` K-quant MoE Kernels):**
+    - Added MoE helper kernels (`moe_shexp_gate_add_f32`, `moe_gather_f32`, `moe_accum_slots_f32` in `qwen35.cu`), `kq_moe_gu_m1` / `kq_moe_dn_m1` (`matmul.cu`, `48` regs on `sm_80/86`, `0` spills across `sm_75..120`), and `blockIdx.y` batching in `swiglu_q8k_f32` (`decode.cu`, `19` regs, `0` spills); regenerated `src/gpu_cuda/kernels_ptx.inc`.
+    - Added VRAM SLRU expert arena (`1025` slots / `3038 MiB`, `4282 MiB` total VRAM), 2-slot pinned staging (`host_moe_stage_` + `ev_moe_stage_[2]`), single-copy packed `M=1` metadata (`moe_m1_meta_d_`), fixed `moe_touch_slot` erasing `s.freq = 1` on `tier 1 -> 2` promotion, and added `[2c]` CPU emulation + GPU parity tests in `tests/test_cuda.cpp`.
+    - `test_cuda.exe` passed `[2c]` + all checks prior to the final `f >= 8` tweak (`task-3544`). Earlier Step 5.2 `test_slice3.exe` (`Test 1d` Q8_0/Q4_K MoE + `Test 1f` qwen35moe) passed (`task-3387`).
+    - On `Qwen3-30B-A3B-Q4_K_M.packed` with batched `M=1` kernels + `f >= 6` (`task-3565`, single `--profile` + `run` check before final tweak): `pp64 = 52.69 t/s` (`16.8x` vs `llama-bench` baseline), `tg32 = 4.03 t/s` (`248.11 ms/tok`), greedy `tg48 = 4.26 t/s` token-identical to `--gpu off` (`Rayleigh scattering...`).
+
+#### What Is Not Done / Not Tested
+- **Last uncommitted edit (`f >= 8 && f > vict.freq + 2` SLRU admit bar + removal of temporary `RI_MOE_DIAG`):** built cleanly (`task-3573`), but **`test_slice3`, `test_cuda`, and `Qwen3-30B-A3B` benchmarks were not re-run** afterward because host RAM dropped to `avail 1.45 GiB` (`Commit 27.13 / 34.71 GiB`, `budget B_ram 0.00 GiB`), triggering `Insufficient RAM/commit budget` on load.
+- **Incomplete benchmarks / suites on `nvidia-6gb-peak`:**
+  - Alternating `>= 3`-run `Qwen3-30B-A3B-Q4_K_M` benchmark (`ramyainfer --gpu auto` vs `llama-bench`) after Step 5.2 not completed.
+  - Alternating 3-run speed tables for `Qwen3.5-0.8B`, `Qwen3.5-4B`, and `Ternary-Bonsai-2.5-27B` vs `llama.cpp` / PrismML not logged in this session.
+  - **Item 5b (`Inkling-2-Mini-UD-Q4_K_M`)** and **Item 5c (`Qwen3.6-35B-A3B-UD-Q4_K_M`)** CUDA paths, `Test T` (`test_slice3_kernels`), and benchmarks not started.
+  - Final 8-suite verification (`test_slice1`, `test_slice2_kernels`, `test_slice2`, `test_slice3_kernels`, `test_slice3 --real`, `test_inkling2`, `test_slice4`, `test_cuda`) not re-run after the final edit.

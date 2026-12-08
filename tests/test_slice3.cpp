@@ -564,6 +564,7 @@ bool test_looped_variant(bool stock) {
         Qwen35RunConfig cfg;
         cfg.max_context = 128;
         cfg.use_mtp = false;
+        cfg.gpu_mode = vk::GpuMode::Off;
         cfg.prefill_chunk = 3; // multi-chunk prefill: per-pass state must carry across chunks
         if (adapter) { cfg.loop_adapter = adapter->wstring(); cfg.loop_passes = T; }
         Qwen35Model m;
@@ -746,6 +747,7 @@ bool test_qwen35_small_golden() {
     std::printf("Test 1b: Qwen3.5-0.8B-Q8_0 greedy parity vs upstream llama.cpp...\n");
     Qwen35RunConfig cfg;
     cfg.max_context = 256;
+    cfg.gpu_mode = vk::GpuMode::Off;
     Qwen35Model model;
     auto lr = model.load(kQwen35SmallPath, cfg);
     CHECK(static_cast<bool>(lr), lr ? "" : lr.error().message.c_str());
@@ -796,7 +798,30 @@ bool test_qwen35_small_golden() {
             return false;
         }
     }
-    std::printf("  PASS (64 tokens byte-identical to llama.cpp, spec OFF and ON)\n");
+    std::printf("  PASS (CPU: 64 tokens byte-identical to llama.cpp CPU, spec OFF and ON)\n");
+
+    // Also verify GPU CUDA path matches upstream llama.cpp GPU (-ngl 99) byte-identically when CUDA is available.
+    model.shutdown();
+    cfg.gpu_mode = vk::GpuMode::Auto;
+    Qwen35Model gpu_model;
+    auto glr = gpu_model.load(kQwen35SmallPath, cfg);
+    CHECK(static_cast<bool>(glr), glr ? "" : glr.error().message.c_str());
+    if (gpu_model.cuda_dispatch_count() == 0 && !gpu_model.load_stats().gpu_info.empty() &&
+        gpu_model.load_stats().gpu_info.find("cuda q35 decode") != std::string::npos) {
+        constexpr const char* kQwen35SmallGpuGolden =
+            "The sky appears blue because sunlight hits the Earth's atmosphere, where the shorter wavelengths of blue light scatter more efficiently than longer wavelengths like red and orange. This scattering effect is most pronounced at the upper levels of the atmosphere, where the path length for light is greatest, giving us the classic blue hue we see.<|im_end|>";
+        for (bool spec : {false, true}) {
+            std::string out;
+            auto gr = gpu_model.generate_greedy(ids, 64, spec, [&](int32_t t) { out += gpu_model.tokenizer().decode_token(t); });
+            CHECK(static_cast<bool>(gr), "Qwen3.5-0.8B GPU generate failed");
+            if (out != kQwen35SmallGpuGolden) {
+                std::fprintf(stderr, "Qwen3.5-0.8B GPU mismatch (spec=%d):\n--- got ---\n%s\n--- want ---\n%s\n",
+                             spec ? 1 : 0, out.c_str(), kQwen35SmallGpuGolden);
+                return false;
+            }
+        }
+        std::printf("  PASS (GPU: byte-identical to llama.cpp -ngl 99, spec OFF and ON)\n");
+    }
     return true;
 }
 
@@ -824,6 +849,36 @@ bool test_real_bonsai_ptq1() {
 
 // Dense qwen3 through the general Qwen35Model must reproduce the Q8_0-specialised Qwen3Model exactly
 // (Qwen3Model itself is gated against llama.cpp in test_slice2).
+// Optional real mixed-Q4_K_M regression (set RI_QWEN3_F16_MODEL to its sidecar).
+bool test_dense_qwen3_f16_values() {
+    const char* path = std::getenv("RI_QWEN3_F16_MODEL");
+    if (!path || !*path) {
+        std::printf("Test F16 model [SKIP]: RI_QWEN3_F16_MODEL not set\n");
+        return true;
+    }
+    std::printf("Test F16 model: Qwen3-8B mixed F16 value projections, bounded streaming smoke...\n");
+    Qwen35RunConfig cfg;
+    cfg.max_context = 256;
+    cfg.threads = 6;
+    cfg.mem_mode = Qwen35MemMode::StreamIoRing;
+    cfg.gpu_mode = vk::GpuMode::Off;
+    Qwen35Model model;
+    auto loaded = model.load(std::filesystem::path(path).wstring(), cfg);
+    CHECK(static_cast<bool>(loaded), loaded ? "" : loaded.error().message.c_str());
+    const std::string prompt = "<|im_start|>user\nWhat is 2+2? Answer in one short sentence. /no_think<|im_end|>\n"
+                               "<|im_start|>assistant\n<think>\n\n</think>\n\n";
+    const auto ids = model.tokenizer().encode(prompt, true);
+    std::string text;
+    auto generated = model.generate_greedy(ids, 16, false, [&](int32_t token) {
+        text += model.tokenizer().decode_token(token);
+    });
+    CHECK(static_cast<bool>(generated), "Mixed-F16 generation failed");
+    CHECK(text.find("2 + 2 equals 4.") != std::string::npos, "Mixed-F16 answer differs from llama.cpp reference smoke");
+    std::printf("  PASS (same short arithmetic answer as llama.cpp; not a general quality evaluation)\n");
+    model.shutdown();
+    return true;
+}
+
 bool test_dense_qwen3_generic() {
     const wchar_t* path = model_file(L"Qwen3-0.6B-Q8_0.gguf");
     if (!std::filesystem::exists(path)) {
@@ -1288,6 +1343,9 @@ bool test_real_bonsai_27b() {
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::setvbuf(stderr, nullptr, _IONBF, 0);
+    if (argc == 2 && std::string_view(argv[1]) == "--f16-model-only") {
+        return test_dense_qwen3_f16_values() ? 0 : 1;
+    }
     bool run_real = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string_view(argv[i]) == "--real") run_real = true;
@@ -1296,6 +1354,7 @@ int main(int argc, char** argv) {
     if (!test_synthetic_looped_adapter()) return 1;
     if (!test_qwen35_small_golden()) return 1;
     if (!test_dense_qwen3_generic()) return 1;
+    if (!test_dense_qwen3_f16_values()) return 1;
     if (!test_synthetic_moe(GGMLType::Q8_0)) return 1;
     if (!test_synthetic_moe(GGMLType::Q4_K)) return 1;
     if (!test_synthetic_qwen35moe()) return 1;

@@ -4,11 +4,27 @@
 #include <cstdio>
 #include <cstring>
 #include <vector>
+#include "kernels/kquant.hpp"
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 namespace winfer::cuda {
 
 namespace {
 #include "gpu_cuda/kernels_ptx.inc"
+void release_mapped_host_pages(const void* host, size_t bytes) {
+#ifdef _WIN32
+    MEMORY_BASIC_INFORMATION info{};
+    if (VirtualQuery(host, &info, sizeof(info)) && info.Type == MEM_MAPPED && info.Protect == PAGE_READONLY) {
+        // For unlocked mapped pages, VirtualUnlock removes them from this process's
+        // working set. Their read-only file backing remains intact for CPU fallback.
+        (void)VirtualUnlock(const_cast<void*>(host), bytes);
+    }
+#else
+    (void)host; (void)bytes;
+#endif
+}
 } // namespace
 
 CudaBackend::~CudaBackend() {
@@ -86,6 +102,12 @@ Result<void> CudaBackend::init() {
         shutdown();
         return fail(msg);
     }
+    const CUresult lrq = api_->cuModuleLoadDataEx(&mod_qwen35_, kPtx_qwen35, 2, opts, vals);
+    if (lrq != CUDA_SUCCESS) {
+        const std::string msg = "cuda: PTX JIT (qwen35) failed: " + error_string(*api_, lrq) + " " + err_log.data();
+        shutdown();
+        return fail(msg);
+    }
     if (auto r = check(api_->cuModuleGetFunction(&fn_q8p8_gemm_, mod_, "q8p8_gemm"), "get q8p8_gemm"); !r) return r;
     if (auto r = check(api_->cuModuleGetFunction(&fn_q8p8_gemv_, mod_, "q8p8_gemv"), "get q8p8_gemv"); !r) return r;
     if (auto r = check(api_->cuModuleGetFunction(&fn_f32_gemm_, mod_, "f32_gemm"), "get f32_gemm"); !r) return r;
@@ -93,6 +115,24 @@ Result<void> CudaBackend::init() {
     if (auto r = check(api_->cuEventCreate(&ev0_, 0), "cuEventCreate"); !r) return r;
     if (auto r = check(api_->cuEventCreate(&ev1_, 0), "cuEventCreate"); !r) return r;
 
+    const char* kq_names[] = {"q4k_gemv", "q5k_gemv", "q6k_gemv"};
+    const char* kq_gemm_names[] = {"q4k_gemm", "q5k_gemm", "q6k_gemm"};
+    for (int i = 0; i < 3; ++i) {
+        if (auto r = check(api_->cuModuleGetFunction(&fn_kq_[i], mod_, kq_names[i]), kq_names[i]); !r) return r;
+        if (auto r = check(api_->cuModuleGetFunction(&fn_kq_gemm_[i], mod_, kq_gemm_names[i]), kq_gemm_names[i]); !r) return r;
+    }
+    if (info_.cc_major >= 8) {
+        const CUresult lr3 = api_->cuModuleLoadDataEx(&mod_sm80_, kPtx_matmul_sm80, 2, opts, vals);
+        if (lr3 != CUDA_SUCCESS) {
+            const std::string msg = "cuda: PTX JIT (sm80) failed: " + error_string(*api_, lr3) + " " + err_log.data();
+            shutdown();
+            return fail(msg);
+        }
+        const char* kq_tc_names[] = {"q4k_gemm_tc", "q5k_gemm_tc", "q6k_gemm_tc"};
+        for (int i = 0; i < 3; ++i) {
+            if (auto r = check(api_->cuModuleGetFunction(&fn_kq_gemm_tc_[i], mod_sm80_, kq_tc_names[i]), kq_tc_names[i]); !r) return r;
+        }
+    }
     recompute_cache_budget();
     ready_ = true;
     return {};
@@ -109,7 +149,7 @@ void CudaBackend::recompute_cache_budget() {
 
 Result<CUfunction> CudaBackend::function(const char* name) const {
     CUfunction f = nullptr;
-    for (CUmodule m : {mod_, mod_decode_}) {
+    for (CUmodule m : {mod_, mod_decode_, mod_qwen35_, mod_sm80_}) {
         if (m && api_->cuModuleGetFunction(&f, m, name) == CUDA_SUCCESS && f) return f;
     }
     return fail(std::string("cuda: kernel not found: ") + name);
@@ -144,10 +184,16 @@ void CudaBackend::shutdown() {
     mod_ = nullptr;
     if (mod_decode_) api_->cuModuleUnload(mod_decode_);
     mod_decode_ = nullptr;
+    if (mod_qwen35_) api_->cuModuleUnload(mod_qwen35_);
+    mod_qwen35_ = nullptr;
+    if (mod_sm80_) api_->cuModuleUnload(mod_sm80_);
+    mod_sm80_ = nullptr;
+    for (int i = 0; i < 3; ++i) fn_kq_gemm_tc_[i] = nullptr;
     external_.clear();
     if (ctx_) api_->cuDevicePrimaryCtxRelease(dev_);
     ctx_ = nullptr;
     ready_ = false;
+    model_kquant_enabled_ = false;
 }
 
 std::string CudaBackend::describe() const {
@@ -276,6 +322,76 @@ Result<void> CudaBackend::matmul_q8_0_panel8(const float* X, const uint8_t* W_pa
     auto w = weight_on_device(W_panel8, w_bytes, static_weight);
     if (!w) return w.error();
     return run_matmul(fn_q8p8_gemm_, fn_q8p8_gemv_, X, *w, Y, M, N, K);
+}
+
+Result<bool> CudaBackend::cache_resident_weight(const void* host, size_t bytes) {
+    if (!can_cache_weight(host, bytes)) return false;
+    if (cache_.find(host) != cache_.end()) return true;
+    if (auto r = make_current(); !r) return r.error();
+    CUdeviceptr pointer = 0;
+    if (api_->cuMemAlloc(&pointer, bytes) != CUDA_SUCCESS) return false;
+    auto copied = check(api_->cuMemcpyHtoDAsync(pointer, host, bytes, stream_), "upload resident weight");
+    if (copied) copied = check(api_->cuStreamSynchronize(stream_), "cache resident weight");
+    if (!copied) {
+        api_->cuMemFree(pointer);
+        return copied.error();
+    }
+    lru_.push_front(host);
+    cache_[host] = CachedWeight{DevBuf{pointer, bytes}, lru_.begin()};
+    cache_bytes_ += bytes;
+    if (model_kquant_enabled_) release_mapped_host_pages(host, bytes);
+    return true;
+}
+
+bool CudaBackend::can_cache_weight(const void* host, size_t bytes) const {
+    if (!ready_) return false;
+    if (auto it = cache_.find(host); it != cache_.end()) return it->second.buf.bytes == bytes;
+    return bytes <= cache_budget_ && cache_bytes_ <= cache_budget_ - bytes;
+}
+
+Result<void> CudaBackend::matmul_kquant(const int8_t* X, const float* scales, const uint8_t* W, float* Y,
+                                       uint32_t M, uint32_t N, uint32_t K, GGMLType type, bool static_weight) {
+    if (!ready_) return fail("cuda: backend not ready");
+    if (!is_kquant(type) || !M || !N || !K || N % 8 || K % 256 || M > 65535)
+        return fail("cuda: K-quant requires Q4_K/Q5_K/Q6_K, N % 8 == 0, K % 256 == 0, 0 < M <= 65535");
+    if (auto r = make_current(); !r) return r;
+    const size_t wb = size_t(N / 8) * (K / 256) * kq_panel_sb_bytes(type);
+    if (model_kquant_enabled_ && static_weight) {
+        auto admitted = cache_resident_weight(W, wb);
+        if (!admitted) return admitted.error();
+        if (!*admitted) return fail("cuda: resident K-quant allocation unavailable; use CPU fallback");
+    }
+    auto w = weight_on_device(W, wb, static_weight);
+    if (!w) return w.error();
+    const size_t xb = size_t(M) * K, doff = (xb + 255) & ~size_t(255);
+    const size_t db = size_t(M) * (K / 256) * sizeof(float), yb = size_t(M) * N * sizeof(float);
+    if (auto r = ensure(x_buf_, doff + db); !r) return r;
+    if (auto r = ensure(y_buf_, yb); !r) return r;
+    if (auto r = ensure_host(std::max(doff + db, yb)); !r) return r;
+    std::memcpy(host_stage_, X, xb);
+    std::memcpy(static_cast<char*>(host_stage_) + doff, scales, db);
+    if (auto r = check(api_->cuMemcpyHtoDAsync(x_buf_.ptr, host_stage_, doff + db, stream_), "upload Q8_K"); !r) return r;
+    CUdeviceptr xp = x_buf_.ptr, dp = xp + doff, wp = *w, yp = y_buf_.ptr;
+    uint32_t qt = type == GGMLType::Q4_K ? 4 : type == GGMLType::Q5_K ? 5 : 6;
+    void* args[] = {&xp, &dp, &wp, &yp, &M, &N, &K};
+    api_->cuEventRecord(ev0_, stream_);
+    if (M >= 2u && fn_kq_gemm_tc_[qt - 4]) {
+        const unsigned grid_m = (M + 63u) / 64u;
+        if (auto r = check(api_->cuLaunchKernel(fn_kq_gemm_tc_[qt - 4], ((N / 8) + 7) / 8, grid_m, 1, 256, 1, 1, 0, stream_, args, nullptr), "launch kq gemm tc"); !r) return r;
+    } else if (M >= 2u && fn_kq_gemm_[qt - 4]) {
+        const unsigned grid_m = (M + 7u) / 8u;
+        if (auto r = check(api_->cuLaunchKernel(fn_kq_gemm_[qt - 4], ((N / 8) + 3) / 4, grid_m, 1, 128, 1, 1, 0, stream_, args, nullptr), "launch kq gemm"); !r) return r;
+    } else {
+        if (auto r = check(api_->cuLaunchKernel(fn_kq_[qt - 4], ((N / 8) + 3) / 4, M, 1, 128, 1, 1, 0, stream_, args, nullptr), "launch kq"); !r) return r;
+    }
+    api_->cuEventRecord(ev1_, stream_);
+    if (auto r = check(api_->cuMemcpyDtoHAsync(host_stage_, yp, yb, stream_), "download KQ output"); !r) return r;
+    if (auto r = check(api_->cuStreamSynchronize(stream_), "sync KQ"); !r) return r;
+    float ms = 0;
+    if (api_->cuEventElapsedTime(&ms, ev0_, ev1_) == CUDA_SUCCESS) last_kernel_ms_ = ms;
+    std::memcpy(Y, host_stage_, yb);
+    ++dispatches_;
+    return {};
 }
 
 Result<void> CudaBackend::matmul_f32(const float* X, const float* W, float* Y, uint32_t M, uint32_t N, uint32_t K,

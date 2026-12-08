@@ -42,6 +42,15 @@ public:
                             bool static_weight);
     Result<void> matmul_q8_0_panel8(const float* X, const uint8_t* W_panel8, float* Y, uint32_t M, uint32_t N,
                                     uint32_t K, bool static_weight);
+    // Q8_K activations; weights remain in their original packed K-quant representation.
+    Result<void> matmul_kquant(const int8_t* X, const float* scales, const uint8_t* W, float* Y,
+                               uint32_t M, uint32_t N, uint32_t K, GGMLType type, bool static_weight);
+    // Admission without eviction: models fall back to CPU once the resident prefix fills VRAM.
+    bool can_cache_weight(const void* host, size_t bytes) const;
+    void enable_model_kquant(bool enabled) { model_kquant_enabled_ = enabled; }
+    bool model_kquant_enabled() const { return model_kquant_enabled_; }
+    void limit_weight_cache(uint64_t bytes) { if (bytes < cache_budget_) cache_budget_ = bytes; }
+    Result<bool> cache_resident_weight(const void* host, size_t bytes);
     void clear_weight_cache();
     uint64_t dispatch_count() const { return dispatches_; }
     // GPU time of the kernels in the most recent matmul call (CUDA events; excludes PCIe copies).
@@ -80,12 +89,17 @@ private:
 
     const DriverApi* api_ = nullptr;
     bool ready_ = false;
+    bool model_kquant_enabled_ = false;
     CUdevice dev_ = 0;
     CUcontext ctx_ = nullptr;
     CUmodule mod_ = nullptr;
-    CUmodule mod_decode_ = nullptr;
+    CUmodule mod_decode_ = nullptr, mod_qwen35_ = nullptr;
+    CUmodule mod_sm80_ = nullptr;
     CUstream stream_ = nullptr;
     CUfunction fn_q8p8_gemm_ = nullptr, fn_q8p8_gemv_ = nullptr, fn_f32_gemm_ = nullptr;
+    CUfunction fn_kq_[3]{};
+    CUfunction fn_kq_gemm_[3]{};
+    CUfunction fn_kq_gemm_tc_[3]{};
     CUevent ev0_ = nullptr, ev1_ = nullptr;
     double last_kernel_ms_ = 0.0;
     CudaDeviceInfo info_;

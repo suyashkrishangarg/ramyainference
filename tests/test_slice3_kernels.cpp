@@ -571,6 +571,37 @@ std::vector<uint8_t> make_random_nvfp4_raw(size_t cols, size_t rows, uint32_t se
     return raw;
 }
 
+bool test_f16_value_projection() {
+    std::printf("Test F16: RowPanel8 value projection vs independent sequential FMA reference...\n");
+    std::mt19937 rng(871);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    for (size_t cols : {1, 13, 64, 257}) for (size_t rows : {1, 7, 8, 13, 24}) {
+        std::vector<uint16_t> raw(rows * cols);
+        for (auto& v : raw) v = fp32_to_fp16(dist(rng));
+        std::vector<uint8_t> packed(rows * cols * sizeof(uint16_t));
+        pack_rowpanel8(reinterpret_cast<const uint8_t*>(raw.data()), packed.data(), cols, rows, GGMLType::F16);
+        for (size_t M : {1, 3, 8}) {
+            std::vector<float> x(M * cols), ref(M * rows);
+            for (auto& v : x) v = dist(rng);
+            for (size_t t = 0; t < M; ++t) for (size_t r = 0; r < rows; ++r) {
+                float sum = 0.0f;
+                for (size_t k = 0; k < cols; ++k) sum = std::fmaf(fp16_to_fp32(raw[r * cols + k]), x[t * cols + k], sum);
+                ref[t * rows + r] = sum;
+            }
+            for (int nth : {1, 4}) {
+                ComputePool pool;
+                CHECK(static_cast<bool>(pool.init(nth)), "F16 pool init");
+                std::vector<float> y(M * rows, -99.0f);
+                matmul_f16_rowpanel8(pool, reinterpret_cast<const uint16_t*>(packed.data()), x.data(), y.data(), M, cols, rows);
+                CHECK(std::memcmp(y.data(), ref.data(), y.size() * sizeof(float)) == 0, "F16 projection differs from sequential reference");
+                pool.shutdown();
+            }
+        }
+    }
+    std::printf("  PASS (odd dimensions, partial panels, batches and thread counts; bit-exact)\n");
+    return true;
+}
+
 bool test_nvfp4_kernels() {
     std::printf("Test N: NVFP4 P_ROWPANEL8 bijection, LUT, AVX_VNNI/AVX2/Scalar parity & multi-target...\n");
     // 1. Check UE4M3 LUT spot values against known E4M3 exponent/mantissa encoding
@@ -626,7 +657,7 @@ bool test_nvfp4_kernels() {
             dequantize_row_nvfp4_ref(raw.data() + r * row_bytes, wf.data() + r * sh.cols, sh.cols);
         }
 
-        for (size_t M : {1, 2, 3, 5, 6, 7, 13}) {
+        for (size_t M : {1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 13}) {
             auto x = make_random_f32(M * sh.cols, static_cast<uint32_t>(M * 41 + sh.cols));
             Q8ActBatch act;
             prepare_q8_activations(x.data(), M, sh.cols, act, nullptr);
@@ -775,7 +806,13 @@ bool test_inkling2_tokenizer() {
     return true;
 }
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--f16-only") == 0) {
+        return test_f16_value_projection() ? 0 : 1;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--nvfp4-only") == 0) {
+        return test_nvfp4_kernels() ? 0 : 1;
+    }
     std::printf("=== Slice 3A Kernel Verification Suite (PQ2_0 + Q4_0 + Hadamard FWHT-1024) ===\n");
     if (!test_packing_roundtrip_and_real_gguf()) return 1;
     if (!run_matmul_parity_suite<true>("PQ2_0", IsaTier::AVX_VNNI)) return 1;
@@ -785,8 +822,9 @@ int main() {
     if (!run_matmul_parity_suite<false>("Q4_0", IsaTier::AVX2_FMA_F16C)) return 1;
     if (!test_hadamard_and_gdn_perm()) return 1;
     if (!test_kquant_kernels()) return 1;
+    if (!test_f16_value_projection()) return 1;
     if (!test_nvfp4_kernels()) return 1;
     if (!test_inkling2_tokenizer()) return 1;
-    std::printf("ALL SLICE 3A KERNEL TESTS PASSED (10/10).\n");
+    std::printf("ALL EXECUTED SLICE 3A KERNEL TESTS PASSED (see SKIP lines for unavailable models).\n");
     return 0;
 }

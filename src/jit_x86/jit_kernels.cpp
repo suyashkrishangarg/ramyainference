@@ -1963,6 +1963,8 @@ struct GenPq2RlTile : Xbyak::CodeGenerator {
 // Zero stack bounce: nibbles are unpacked in YMM registers into u=w+12 and reused across NT tokens.
 struct GenNvfp4RlTile : Xbyak::CodeGenerator {
     GenNvfp4RlTile(bool use_vnni, int NT) : Xbyak::CodeGenerator(32768) {
+        // YMM13..15 hold constants; six tokens would alias them with temporaries.
+        if (NT < 1 || NT > 5) throw Xbyak::Error(Xbyak::ERR_BAD_PARAMETER);
         using namespace Xbyak;
         setDefaultEncoding(VexEncoding);
         auto acc = [&](int t) { return Ymm(t); };
@@ -2330,6 +2332,38 @@ Result<void> JitKernels::init(JitCodeArena& arena, const CpuFeatures& cpu, IsaTi
         for (auto& row : kq_tile) for (auto& f : row) f = nullptr;
     }
     return {};
+}
+
+void matmul_f16_rowpanel8(ComputePool& pool, const uint16_t* weights, const float* x,
+                         float* out, size_t n_tokens, size_t cols, size_t rows) {
+    const size_t panels = (rows + 7) / 8;
+    auto work = [&](uint64_t begin, uint64_t end, uint32_t) {
+        for (uint64_t p = begin; p < end; ++p) {
+            const size_t lanes = (std::min)(size_t(8), rows - size_t(p) * 8);
+            const uint16_t* wp = weights + p * cols * 8;
+            for (size_t t = 0; t < n_tokens; ++t) {
+                const float* xt = x + t * cols;
+                float* yt = out + t * rows + p * 8;
+                if (lanes == 8) {
+                    __m256 sum = _mm256_setzero_ps();
+                    for (size_t k = 0; k < cols; ++k) {
+                        const __m256 w = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(wp + k * 8)));
+                        sum = _mm256_fmadd_ps(w, _mm256_set1_ps(xt[k]), sum);
+                    }
+                    _mm256_storeu_ps(yt, sum);
+                } else {
+                    for (size_t lane = 0; lane < lanes; ++lane) {
+                        float sum = 0.0f;
+                        for (size_t k = 0; k < cols; ++k) {
+                            sum = std::fmaf(fp16_to_fp32(wp[k * lanes + lane]), xt[k], sum);
+                        }
+                        yt[lane] = sum;
+                    }
+                }
+            }
+        }
+    };
+    pool.parallel_for_range(panels, 1, work);
 }
 
 void prepare_q8_activations(const float* x, size_t n_tokens, size_t k, Q8ActBatch& out, ComputePool* pool) {
@@ -2715,7 +2749,7 @@ void dispatch_rowpanel8_matmul(const RowPanel8Ops& ops, ComputePool& pool,
             const uint64_t p_ch = (total_groups >= 4096) ? 32 : 16;
             const uint64_t e_ch = (total_groups >= 4096) ? 16 : 4;
             const uint64_t e_cut = (total_groups >= 4096) ? 128 : 32;
-            pool.parallel_for_dynamic(total_groups, p_ch, gemv_work, true, e_ch, e_cut);
+            pool.parallel_for_dynamic(total_groups, p_ch, gemv_work, false, e_ch, e_cut);
         } else {
             pool.parallel_for_range(total_groups, 1, gemv_work);
         }
@@ -2725,7 +2759,7 @@ void dispatch_rowpanel8_matmul(const RowPanel8Ops& ops, ComputePool& pool,
     if (M >= 16 || ops.pq2pl) {
         pool.parallel_for_dynamic(total_groups, 8, [&](uint64_t gb, uint64_t ge, uint32_t) {
             eval_panel_range_batched(ops, packed_w, act, out, cols, rows, gb, ge);
-        }, true, 2, 48);
+        }, M >= 16, 2, 48);
     } else {
         pool.parallel_for_range(total_groups, 1, [&](uint64_t gb, uint64_t ge, uint32_t) {
             eval_panel_range_batched(ops, packed_w, act, out, cols, rows, gb, ge);
@@ -2768,9 +2802,9 @@ void dispatch_rowpanel8_multi(const RowPanel8Ops& ops, ComputePool& pool,
     };
 
     if (act.n_tokens >= 16 || (ops.pq2pl && act.n_tokens > 1)) {
-        pool.parallel_for_dynamic(total_groups, 8, dispatch, true, 2, 48);
+        pool.parallel_for_dynamic(total_groups, 8, dispatch, act.n_tokens >= 16, 2, 48);
     } else if (act.n_tokens == 1 && total_groups >= 64) {
-        pool.parallel_for_dynamic(total_groups, 16, dispatch, true, 4, 32);
+        pool.parallel_for_dynamic(total_groups, 16, dispatch, false, 4, 32);
     } else {
         pool.parallel_for_range(total_groups, 1, dispatch);
     }
@@ -2951,7 +2985,7 @@ void dispatch_ffn_swiglu(const RowPanel8Ops& ops, ComputePool& pool,
         }
     };
     if (M >= 16 || ops.pq2pl) {
-        pool.parallel_for_dynamic(total_groups, 4, ffn_dispatch, true, 2, 48);
+        pool.parallel_for_dynamic(total_groups, 4, ffn_dispatch, M >= 16, 2, 48);
     } else {
         pool.parallel_for_range(total_groups, 1, ffn_dispatch);
     }
@@ -3140,7 +3174,7 @@ void ffn_swiglu_q8_0_packed_to_q8(const JitKernels& jk, ComputePool& pool,
         }
     };
     if (full_panels >= 64) {
-        pool.parallel_for_dynamic(full_panels, 16, work, true, 4, 32);
+        pool.parallel_for_dynamic(full_panels, 16, work, false, 4, 32);
     } else {
         pool.parallel_for_range(full_panels, 4, work);
     }

@@ -63,7 +63,7 @@ add_library(winfer_core STATIC
     src/gpu_vk/vk_backend.cpp
     src/gpu_cuda/cuda_driver.cpp
     src/gpu_cuda/cuda_backend.cpp
-    src/gpu_cuda/cuda_decoder.cpp
+    src/gpu_cuda/cuda_decoder.cpp src/gpu_cuda/qwen35_decoder.cpp
 )
 target_compile_definitions(winfer_core PUBLIC XXH_STATIC_LINKING_ONLY)
 target_include_directories(winfer_core PUBLIC src)

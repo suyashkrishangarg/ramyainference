@@ -23,6 +23,7 @@
 #include <vector>
 
 namespace winfer {
+namespace cuda { class CudaDenseDecoder; class CudaQwen35Decoder; }
 
 enum class Qwen35MemMode {
     Auto = 0,
@@ -223,7 +224,7 @@ struct Qwen35Timing {
 
 class Qwen35Model {
 public:
-    Qwen35Model() = default;
+    Qwen35Model();
     ~Qwen35Model();
     Qwen35Model(const Qwen35Model&) = delete;
     Qwen35Model& operator=(const Qwen35Model&) = delete;
@@ -266,12 +267,14 @@ public:
     uint64_t release_moe_cache(uint64_t bytes) { return moe_cache_.shrink(bytes); }
     uint64_t moe_cache_bytes() const { return moe_cache_.enabled() ? moe_cache_.live_bytes() : 0; }
 
-    const float* logits() const { return logits_buf_.data(); }
+    const float* logits() const;
     const std::vector<float>& last_hidden() const { return last_h_; }
     uint32_t sample_greedy() const;
 
     const Qwen35Config&    config() const { return cfg_; }
     const Qwen35RunConfig& run_config() const { return run_cfg_; }
+    uint64_t cuda_dispatch_count() const;
+    uint64_t cuda_cached_weight_bytes() const;
     const Qwen35LoadStats& load_stats() const { return load_stats_; }
     const Qwen35Timing&    timing() const { return timing_; }
     const Tokenizer&       tokenizer() const { return tokenizer_; }
@@ -397,6 +400,8 @@ private:
     std::vector<Q8ActBatch> moe_down_acts_; // per routed-expert Down activation batches
 
     MoEExpertCache moe_cache_;
+    bool moe_gpu_acc_active_ = false;
+    bool moe_cpu_res_active_ = false;
     // Elastic expert cache: between tokens, if Windows is low on available RAM, give cache memory back.
     void maybe_shrink_moe_cache();
     uint64_t moe_shrink_last_qpc_ = 0;
@@ -418,6 +423,13 @@ private:
     bool state_tokens_valid_ = false;
     std::vector<int32_t> state_tokens_; // tokens whose effects are in the KV cache / DeltaNet state       // set by request_stop() (e.g. from on_token) to end generate() early
     std::unique_ptr<vk::GpuVkBackend> gpu_;
+    std::unique_ptr<cuda::CudaDenseDecoder> cuda_dec_; std::unique_ptr<cuda::CudaQwen35Decoder> cuda_q35_dec_;
+    uint32_t gpu_prefix_layers_ = 0;
+    std::vector<float> dec_rope_inv_;
+    mutable bool gpu_logits_dirty_ = false;
+    uint32_t gpu_logits_row_ = 0;
+    uint32_t gpu_argmax_ = 0;
+    bool gpu_argmax_valid_ = false;
     bool gpu_init_attempted_ = false;
     uint32_t pick_token(const float* logits, uint64_t pos);
 
@@ -433,7 +445,11 @@ private:
     void run_full_attn_layer(uint32_t il, size_t M, uint32_t pos0, bool kv_only = false);
     Result<void> run_trunk(size_t n_tokens, uint32_t pos0, bool deferred, bool prof, uint64_t qpf);
     Result<void> run_ffn_layer(uint32_t il, size_t M);
-    Result<void> run_moe_ffn(uint32_t il, size_t M);
+    Result<void> run_moe_ffn(uint32_t il, size_t M, bool norm_on_gpu = false);
+    Result<void> eval_moe_cuda_chunk(const float* embd, uint32_t m, uint32_t pos0,
+                                     bool compute_logits, bool all_token_logits,
+                                     float* logits_out, uint32_t* argmax_out,
+                                     bool prof, uint64_t qpf, uint32_t pf0);
     Result<void> init_moe_runtime(const Qwen35RunConfig& cfg, uint64_t reserved_hot_bytes);
     void         moe_spec_prefetch_next(uint32_t next_il);
     void run_lm_head(const Qwen35TensorRef& head_w, const float* hidden_vec, float* out_logits);

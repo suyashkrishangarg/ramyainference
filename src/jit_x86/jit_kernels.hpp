@@ -206,6 +206,10 @@ struct JitKernels {
 void ensure_nvfp4_rl_layout(ComputePool& pool, const Q8ActBatch& act, size_t nt);
 
 // Quantizes [n_tokens, k] floats into Q8ActBatch (matching quantize_row_q8_0_ref bit-for-bit).
+// F16 RowPanel8 weights with unquantized F32 activations (including partial row panels).
+void matmul_f16_rowpanel8(ComputePool& pool, const uint16_t* weights, const float* x,
+                         float* out, size_t n_tokens, size_t cols, size_t rows);
+
 void prepare_q8_activations(const float* x, size_t n_tokens, size_t k, Q8ActBatch& out, ComputePool* pool = nullptr);
 
 // Fused RMSNorm + Q8 activation quantization (skips intermediate float buffer read/write traffic).

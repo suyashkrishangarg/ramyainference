@@ -442,7 +442,7 @@ void matmul_kq_packed(ComputePool& pool, const JitKernels& jk, const uint8_t* pa
             }
         }
     };
-    if (panels >= 64 && pool.num_threads() > 1) pool.parallel_for_dynamic(panels, 8, work, true, 2, 32);
+    if (panels >= 64 && pool.num_threads() > 1) pool.parallel_for_dynamic(panels, 8, work, M >= 16, 2, 32);
     else pool.parallel_for_range(panels, 1, work);
 }
 
@@ -450,9 +450,9 @@ void matmul_kq_packed(ComputePool& pool, const JitKernels& jk, const uint8_t* pa
 void matmul_kq_multi(ComputePool& pool, const JitKernels& jk, const KqTarget* tg, size_t n_targets) {
     if (n_targets == 0) return;
     const size_t nt = jk.kq_nt_max;
-    std::vector<uint64_t> prefix(n_targets + 1, 0);
+    std::vector<uint64_t> prefix(n_targets + 1, 0); size_t max_M = 0;
     for (size_t i = 0; i < n_targets; ++i) {
-        if (nt > 0) ensure_kq_rl(pool, *tg[i].act, nt);
+        if (nt > 0) ensure_kq_rl(pool, *tg[i].act, nt); max_M = (std::max)(max_M, tg[i].act->k_tokens);
         prefix[i + 1] = prefix[i] + tg[i].rows / 8;
     }
     auto work = [&](uint64_t gb, uint64_t ge, uint32_t) {
@@ -485,7 +485,7 @@ void matmul_kq_multi(ComputePool& pool, const JitKernels& jk, const KqTarget* tg
         }
     };
     const uint64_t total = prefix[n_targets];
-    if (total >= 64 && pool.num_threads() > 1) pool.parallel_for_dynamic(total, 4, work, true, 2, 32);
+    if (total >= 64 && pool.num_threads() > 1) pool.parallel_for_dynamic(total, 4, work, max_M >= 16, 2, 32);
     else pool.parallel_for_range(total, 1, work);
 }
 
