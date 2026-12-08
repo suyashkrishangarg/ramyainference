@@ -665,7 +665,7 @@ Result<void> CudaQwen35Decoder::init(CudaBackend& be, const Qwen35DecoderDesc& d
         }
 
         if (d.moe && n_gpu_ == d.n_layer && d.n_expert > 0 && d.n_ff_exp > 0) {
-            auto align256 = [](size_t v) { return (v + 255ull) & ~255ull; };
+            auto align256 = [](size_t v) -> size_t { return (v + 255u) & ~size_t(255); };
             moe_layers_.resize(n_gpu_);
             size_t max_slot_b = 0;
             bool all_exp_ok = true;
