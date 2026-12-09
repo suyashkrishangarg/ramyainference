@@ -1761,9 +1761,13 @@ Result<void> Qwen35Model::set_images(std::vector<ImageSpan> spans) {
 }
 
 bool Qwen35Model::rope_position(size_t slot, uint32_t& t, uint32_t& h, uint32_t& w) const {
+    return rope_position_in(images_, slot, t, h, w);
+}
+
+bool Qwen35Model::rope_position_in(const std::vector<ImageSpan>& images, size_t slot, uint32_t& t, uint32_t& h, uint32_t& w) {
     // Each image of gw x gh positions advances the rotary position by max(gw, gh) instead of gw * gh.
     size_t shift = 0;
-    for (const ImageSpan& s : images_) {
+    for (const ImageSpan& s : images) {
         const size_t n = size_t(s.gw) * s.gh;
         if (slot < s.pos) break;
         if (slot < s.pos + n) {
@@ -1806,8 +1810,12 @@ struct StateHeader {
 } // namespace
 
 std::vector<int32_t> Qwen35Model::cache_view(const std::vector<int32_t>& prompt) const {
+    return cache_view_of(images_, prompt);
+}
+
+std::vector<int32_t> Qwen35Model::cache_view_of(const std::vector<ImageSpan>& images, const std::vector<int32_t>& prompt) {
     std::vector<int32_t> out = prompt;
-    for (const ImageSpan& s : images_) {
+    for (const ImageSpan& s : images) {
         const size_t n = size_t(s.gw) * s.gh;
         for (size_t i = 0; i < n && s.pos + i < out.size(); ++i)
             out[s.pos + i] = -1 - static_cast<int32_t>((s.hash + i * 0x9E3779B97F4A7C15ull) % 0x3fffffffull);
@@ -2078,7 +2086,7 @@ void Qwen35Model::run_gdn_layer(uint32_t il, size_t M, bool deferred_verify, con
     }
 
     const float q_scale = 1.0f / std::sqrt(static_cast<float>(S));
-    const bool use_batch_conv = (M >= 4 && pool_.num_threads() > 1 &&
+    const bool use_batch_conv = (!multi_ && M >= 4 && pool_.num_threads() > 1 &&
                                  cfg_.ssm_conv_kernel == 4 && L.ssm_conv1d.pack_type == P_ROWPANEL8 &&
                                  (C % 8) == 0 && (S % 8) == 0 && (2 * Hk * S) <= C);
     for (size_t t = 0; t < M; ++t) {
@@ -2091,7 +2099,8 @@ void Qwen35Model::run_gdn_layer(uint32_t il, size_t M, bool deferred_verify, con
         }
         if (!use_batch_conv) {
             float* cout = gdn_conv_out_.data() + t * C;
-            ssm_conv_silu_step(L.ssm_conv1d, conv_state, gdn_qkv_mixed_.data() + t * C, cout, C, cfg_.ssm_conv_kernel);
+            float* cs = multi_ ? rows_[t].conv + static_cast<size_t>(lr) * recr_conv_layer_elems_ : conv_state;
+            ssm_conv_silu_step(L.ssm_conv1d, cs, gdn_qkv_mixed_.data() + t * C, cout, C, cfg_.ssm_conv_kernel);
             for (size_t kh = 0; kh < Hk; ++kh) {
                 l2_norm_scale_avx2(cout + kh * S, S, cfg_.rms_eps, q_scale);
                 l2_norm_scale_avx2(cout + Hk * S + kh * S, S, cfg_.rms_eps, 1.0f);
@@ -2122,7 +2131,8 @@ void Qwen35Model::run_gdn_layer(uint32_t il, size_t M, bool deferred_verify, con
                 const float* kv   = cout + Hk * S + kh * S;
                 const float* vv   = cout + 2 * Hk * S + hv * S;
                 float* ov         = gdn_out_.data() + t * Di + hv * S;
-                gdn_head_step_avx2(t == 0 ? sin_h : sout_h, sout_h,
+                float* srow = multi_ ? rows_[t].s + static_cast<size_t>(lr) * recr_s_layer_elems_ + hv * S * S : nullptr;
+                gdn_head_step_avx2(multi_ ? srow : (t == 0 ? sin_h : sout_h), multi_ ? srow : sout_h,
                                    kv, qv, vv,
                                    gdn_gate_[t * Hv + hv], gdn_beta_[t * Hv + hv], S, ov);
             }
@@ -2220,9 +2230,9 @@ void Qwen35Model::run_full_attn_layer(uint32_t il, size_t M, uint32_t pos0, bool
     // With images in the prompt: text uses its shifted position; image tokens rotate each frequency pair by the
     // time, row or column position, interleaved pair by pair (pair i: i % 3 == 0 -> t, 1 -> h, 2 -> w, within the
     // section sizes), on the NeoX pair layout (i, i + rotary_dim / 2).
-    auto rope_slot = [&](float* x, size_t n_heads, size_t slot) {
+    auto rope_slot = [&](float* x, size_t n_heads, size_t slot, const std::vector<ImageSpan>& imgs) {
         uint32_t pt, ph, pw;
-        if (!rope_position(slot, pt, ph, pw)) {
+        if (!rope_position_in(imgs, slot, pt, ph, pw)) {
             rope_neox_f32_avx2(x, n_heads, D, cfg_.rotary_dim, pt, cfg_.rope_freq_base);
             return;
         }
@@ -2245,6 +2255,8 @@ void Qwen35Model::run_full_attn_layer(uint32_t il, size_t M, uint32_t pos0, bool
     };
     auto qk_prep_tokens = [&](size_t tb, size_t te) {
         for (size_t t = tb; t < te; ++t) {
+            const std::vector<ImageSpan>& imgs = multi_ ? *rows_[t].images : images_;
+            const size_t pos = multi_ ? rows_[t].pos : pos0 + t;
             if (!kv_only) {
                 float* qt = q_buf_.data() + t * q_dim;
                 if (gated) {
@@ -2258,8 +2270,8 @@ void Qwen35Model::run_full_attn_layer(uint32_t il, size_t M, uint32_t pos0, bool
                     const float* qf_t = q_full_buf_.data() + t * q_dim;
                     for (size_t h = 0; h < H; ++h) rmsnorm_f32_avx2(qf_t + h * D, qn_w, qt + h * D, D, cfg_.rms_eps);
                 }
-                if (images_.empty()) rope_neox_f32_avx2(qt, H, D, cfg_.rotary_dim, pos0 + static_cast<uint32_t>(t), cfg_.rope_freq_base);
-                else rope_slot(qt, H, pos0 + t);
+                if (imgs.empty()) rope_neox_f32_avx2(qt, H, D, cfg_.rotary_dim, static_cast<uint32_t>(pos), cfg_.rope_freq_base);
+                else rope_slot(qt, H, pos, imgs);
             }
 
             float* kt = k_buf_.data() + t * kv_dim;
@@ -2267,13 +2279,14 @@ void Qwen35Model::run_full_attn_layer(uint32_t il, size_t M, uint32_t pos0, bool
             for (size_t kvh = 0; kvh < Hkv; ++kvh) {
                 rmsnorm_f32_avx2(kt + kvh * D, kn_w, kt + kvh * D, D, cfg_.rms_eps);
             }
-            if (images_.empty()) rope_neox_f32_avx2(kt, Hkv, D, cfg_.rotary_dim, pos0 + static_cast<uint32_t>(t), cfg_.rope_freq_base);
-            else rope_slot(kt, Hkv, pos0 + t);
+            if (imgs.empty()) rope_neox_f32_avx2(kt, Hkv, D, cfg_.rotary_dim, static_cast<uint32_t>(pos), cfg_.rope_freq_base);
+            else rope_slot(kt, Hkv, pos, imgs);
 
-            const size_t pos = pos0 + t;
+            uint8_t* kcl = multi_ ? rows_[t].k + static_cast<size_t>(kvi) * kv_layer_bytes_ : kc_layer;
+            uint8_t* vcl = multi_ ? rows_[t].v + static_cast<size_t>(kvi) * kv_layer_bytes_ : vc_layer;
             for (size_t kvh = 0; kvh < Hkv; ++kvh) {
-                uint8_t* kd = kc_layer + (kvh * max_ctx + pos) * rb;
-                uint8_t* vd = vc_layer + (kvh * max_ctx + pos) * rb;
+                uint8_t* kd = kcl + (kvh * max_ctx + pos) * rb;
+                uint8_t* vd = vcl + (kvh * max_ctx + pos) * rb;
                 if (kv_type_ == KvCacheType::BF16) {
                     store_bf16_row_avx2(kt + kvh * D, reinterpret_cast<uint16_t*>(kd), D);
                     store_bf16_row_avx2(vt + kvh * D, reinterpret_cast<uint16_t*>(vd), D);
@@ -2295,7 +2308,19 @@ void Qwen35Model::run_full_attn_layer(uint32_t il, size_t M, uint32_t pos0, bool
     if (kv_only) return;
 
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(D));
-    if (kv_type_ != KvCacheType::BF16) {
+    if (multi_) { // one query per sequence, each against its own cache
+        for (size_t t = 0; t < M; ++t) {
+            const uint8_t* kcl = rows_[t].k + static_cast<size_t>(kvi) * kv_layer_bytes_;
+            const uint8_t* vcl = rows_[t].v + static_cast<size_t>(kvi) * kv_layer_bytes_;
+            float* qt = q_buf_.data() + t * q_dim;
+            float* ot = attn_out_buf_.data() + t * q_dim;
+            if (kv_type_ != KvCacheType::BF16)
+                attn_quant_small(pool_, kv_type_, qt, kcl, vcl, ot, 1, rows_[t].pos, H, Hkv, D, max_ctx, attn_scale);
+            else
+                attn_decode_chunked_avx2(pool_, qt, reinterpret_cast<const uint16_t*>(kcl), reinterpret_cast<const uint16_t*>(vcl),
+                                         ot, H, Hkv, D, max_ctx, rows_[t].pos + 1, attn_scale, nullptr);
+        }
+    } else if (kv_type_ != KvCacheType::BF16) {
         if (M <= 16) { // decode and speculative verification: read the quantized rows directly
             attn_quant_small(pool_, kv_type_, q_buf_.data(), kc_layer, vc_layer, attn_out_buf_.data(),
                              M, pos0, H, Hkv, D, max_ctx, attn_scale);
@@ -3907,6 +3932,169 @@ Result<size_t> Qwen35Model::prefill_prompt(const std::vector<int32_t>& prompt_id
     return reuse;
 }
 
+void Qwen35Model::prepare_sampling(SamplerParams& sp) const {
+    prepare_dry_breakers(sp, cfg_.vocab_size, [&](int32_t t) { return tokenizer_.decode_token(t); });
+    if (sp.grammar) {
+        sp.token_bytes = &tokenizer_.token_bytes();
+        sp.special_tokens = &tokenizer_.special_mask();
+        if (sp.eog_tokens.empty()) sp.eog_tokens = {tokenizer_.im_end_id(), tokenizer_.eos_id()};
+    }
+}
+
+Result<size_t> Qwen35Model::prefill(const std::vector<int32_t>& ids) {
+    if (!loaded_) return fail("Model not loaded");
+    if (ids.empty()) return fail("Prompt cannot be empty");
+    if (ids.size() > run_cfg_.max_context) return fail("Sequence exceeds max_context (" + std::to_string(run_cfg_.max_context) + ")");
+    struct InGenerate { bool& f; InGenerate(bool& x) : f(x) { f = true; } ~InGenerate() { f = false; } } in_gen{in_generate_};
+    active_sampler_ = nullptr;
+    stop_requested_ = false;
+    if (images_.empty()) return prefill_prompt(ids, false, nullptr);
+    for (const ImageSpan& s : images_) {
+        const size_t n = size_t(s.gw) * s.gh;
+        if (s.pos + n > ids.size()) return fail("image span past the end of the prompt");
+        for (size_t i = 0; i < n; ++i)
+            if (ids[s.pos + i] != image_pad_id_) return fail("image span does not cover image-pad tokens");
+    }
+    return prefill_prompt(cache_view(ids), false, nullptr);
+}
+
+Result<void> Qwen35Model::decode_step(int32_t tok) {
+    if (!loaded_ || !state_tokens_valid_ || state_tokens_.empty()) return fail("no sequence to continue");
+    const uint32_t pos = static_cast<uint32_t>(state_tokens_.size());
+    if (pos + 1 > run_cfg_.max_context) return fail("Sequence exceeds max_context (" + std::to_string(run_cfg_.max_context) + ")");
+    struct InGenerate { bool& f; InGenerate(bool& x) : f(x) { f = true; } ~InGenerate() { f = false; } } in_gen{in_generate_};
+    active_sampler_ = nullptr;
+    if (auto r = eval_tokens(&tok, 1, pos, true, nullptr); !r) {
+        state_tokens_valid_ = false;
+        return r.error();
+    }
+    state_tokens_.push_back(tok);
+    return {};
+}
+
+size_t Qwen35Model::seq_reusable(size_t i, const std::vector<int32_t>& ids) const {
+    if (i == cur_seq_) return state_tokens_valid_ ? reusable_prefix(ids) : 0;
+    if (i >= seqs_.size() || !seqs_[i].tokens_valid) return 0;
+    return reusable_prefix(seqs_[i].tokens, seqs_[i].ckpt_pos, is_hybrid(), ids);
+}
+
+Result<void> Qwen35Model::select_seq(size_t i) {
+    if (i == cur_seq_) return {};
+    if (!loaded_) return fail("model not loaded");
+    if (!can_batch()) return fail("parallel conversations need the CPU path (not CUDA whole-model decode or a looped adapter)");
+    if (seqs_.size() <= (std::max)(i, cur_seq_)) seqs_.resize((std::max)(i, cur_seq_) + 1);
+    SeqSlot& n = seqs_[i];
+    if (!n.k && i != 0) {
+        try {
+            n.kv_mem.assign(2ull * n_kv_layers_ * kv_layer_bytes_, 0);
+            n.st_mem.assign(size_t(n_recr_layers_) * (recr_s_layer_elems_ + recr_conv_layer_elems_), 0.0f);
+        } catch (const std::bad_alloc&) {
+            n.kv_mem.clear();
+            n.st_mem.clear();
+            return fail("not enough memory for another conversation");
+        }
+        n.k = n.kv_mem.data();
+        n.v = n.k + size_t(n_kv_layers_) * kv_layer_bytes_;
+        n.s = n.st_mem.data();
+        n.conv = n.s + size_t(n_recr_layers_) * recr_s_layer_elems_;
+    }
+    SeqSlot& c = seqs_[cur_seq_];
+    c.k = k_cache_;
+    c.v = v_cache_;
+    c.s = recr_s_curr_;
+    c.conv = recr_conv_;
+    c.tokens = std::move(state_tokens_);
+    c.tokens_valid = state_tokens_valid_;
+    c.ckpt_s.swap(ckpt_s_);
+    c.ckpt_conv.swap(ckpt_conv_);
+    c.ckpt_pos = ckpt_pos_;
+    c.images = std::move(images_);
+    k_cache_ = n.k;
+    v_cache_ = n.v;
+    recr_s_curr_ = n.s;
+    recr_conv_ = n.conv;
+    state_tokens_ = std::move(n.tokens);
+    state_tokens_valid_ = n.tokens_valid;
+    ckpt_s_.swap(n.ckpt_s);
+    ckpt_conv_.swap(n.ckpt_conv);
+    ckpt_pos_ = n.ckpt_pos;
+    images_ = std::move(n.images);
+    n.tokens.clear();
+    n.images.clear();
+    spec_pos_ = 0; // the draft-rewind snapshot belonged to the other sequence
+    mtp_kv_pos_ = 0;
+    cur_seq_ = i;
+    return {};
+}
+
+const std::vector<int32_t>& Qwen35Model::seq_tokens(size_t i) const {
+    static const std::vector<int32_t> kEmpty;
+    if (i == cur_seq_) return state_tokens_;
+    return i < seqs_.size() ? seqs_[i].tokens : kEmpty;
+}
+
+bool Qwen35Model::seq_tokens_valid(size_t i) const {
+    if (i == cur_seq_) return state_tokens_valid_;
+    return i < seqs_.size() && seqs_[i].tokens_valid;
+}
+
+void Qwen35Model::invalidate_seq(size_t i) {
+    if (i == cur_seq_) { state_tokens_valid_ = false; state_tokens_.clear(); return; }
+    if (i < seqs_.size()) { seqs_[i].tokens_valid = false; seqs_[i].tokens.clear(); }
+}
+
+Result<void> Qwen35Model::decode_batch(const std::vector<size_t>& seqs, const std::vector<int32_t>& tokens,
+                                       std::vector<float>& logits) {
+    const size_t N = seqs.size();
+    if (N == 0 || tokens.size() != N) return fail("decode_batch: one token per sequence");
+    if (!can_batch()) return fail("decode_batch needs the CPU path");
+    rows_.resize(N);
+    for (size_t r = 0; r < N; ++r) {
+        const size_t i = seqs[r];
+        for (size_t q = 0; q < r; ++q) if (seqs[q] == i) return fail("decode_batch: a sequence appears twice");
+        if (i == cur_seq_) {
+            rows_[r] = {k_cache_, v_cache_, recr_s_curr_, recr_conv_, static_cast<uint32_t>(state_tokens_.size()), &images_};
+        } else {
+            if (i >= seqs_.size() || !seqs_[i].k) return fail("decode_batch: sequence " + std::to_string(i) + " has no state");
+            SeqSlot& s = seqs_[i];
+            rows_[r] = {s.k, s.v, s.s, s.conv, static_cast<uint32_t>(s.tokens.size()), &s.images};
+        }
+        if (rows_[r].pos + 1 > run_cfg_.max_context) return fail("Sequence exceeds max_context (" + std::to_string(run_cfg_.max_context) + ")");
+    }
+    if (moe_cache_.has_spec_pending()) {
+        if (auto sr = moe_cache_.finish_spec(io_, UINT32_MAX, nullptr, timing_.moe_spec_hits); !sr) return sr.error();
+    }
+    const size_t E = cfg_.n_embd;
+    hidden_.resize(N * E);
+    residual_.resize(N * E);
+    norm_buf_.resize(N * E);
+    gpu_argmax_valid_ = false;
+    gpu_logits_dirty_ = false;
+    if (auto r = lookup_embeddings(tokens.data(), N, hidden_.data()); !r) return r.error();
+    struct Multi { bool& m; Multi(bool& x) : m(x) { m = true; } ~Multi() { m = false; } } multi_on{multi_};
+    cur_lada_ = nullptr;
+    for (uint32_t il = 0; il < cfg_.n_layer; ++il) {
+        if (layers_[il].is_recr) {
+            run_gdn_layer(il, N, false, nullptr, nullptr, nullptr, nullptr);
+        } else {
+            rmsnorm_batch_f32(pool_, hidden_.data(), reinterpret_cast<const float*>(layers_[il].attn_norm.ptr),
+                              norm_buf_.data(), N, E, cfg_.rms_eps);
+            run_full_attn_layer(il, N, 0, false);
+        }
+        if (auto fr = run_ffn_layer(il, N); !fr) return fr.error();
+    }
+    std::vector<float> h_all(N * E);
+    rmsnorm_batch_f32(pool_, hidden_.data(), reinterpret_cast<const float*>(output_norm_.ptr), h_all.data(), N, E, cfg_.rms_eps);
+    logits.resize(N * cfg_.vocab_size);
+    prepare_act_kq(act_mode_, pool_, h_all.data(), q8_act_, N, E, output_w_.hadamard, cfg_.hdmd_block_size, signs_for(E));
+    matmul_qweight(jit_, pool_, output_w_, q8_act_, logits.data());
+    for (size_t r = 0; r < N; ++r) {
+        if (seqs[r] == cur_seq_) state_tokens_.push_back(tokens[r]);
+        else seqs_[seqs[r]].tokens.push_back(tokens[r]);
+    }
+    return {};
+}
+
 Result<void> Qwen35Model::set_draft_model(Qwen35Model* draft) {
     draft_ = nullptr;
     if (!draft) return {};
@@ -3964,13 +4152,8 @@ Result<Qwen35GenStats> Qwen35Model::generate(const std::vector<int32_t>& prompt_
                                              const std::function<void(int32_t)>& on_token) {
     stop_requested_ = false;
     SamplerParams sp = sampling;
-    prepare_dry_breakers(sp, cfg_.vocab_size, [&](int32_t t) { return tokenizer_.decode_token(t); });
-    if (sp.grammar) {
-        sp.token_bytes = &tokenizer_.token_bytes();
-        sp.special_tokens = &tokenizer_.special_mask();
-        if (sp.eog_tokens.empty()) sp.eog_tokens = {tokenizer_.im_end_id(), tokenizer_.eos_id()};
-        speculate = false; // the grammar state advances one sampled token at a time
-    }
+    prepare_sampling(sp);
+    if (sp.grammar) speculate = false; // the grammar state advances one sampled token at a time
     Sampler sampler(sp);
     active_sampler_ = sp.plain_greedy() ? nullptr : &sampler;
     struct ResetSampler { Sampler*& p; ~ResetSampler() { p = nullptr; } } reset_sampler{active_sampler_};

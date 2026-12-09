@@ -262,6 +262,7 @@ public:
     // The prompt as the cache records it: image positions carry ids derived from the image (see set_images), so a
     // different picture at the same place never matches a cached one.
     std::vector<int32_t> cache_view(const std::vector<int32_t>& prompt) const;
+    static std::vector<int32_t> cache_view_of(const std::vector<ImageSpan>& images, const std::vector<int32_t>& prompt);
     bool supports_images() const { return cfg_.rope_sections[0] + cfg_.rope_sections[1] + cfg_.rope_sections[2] > 0; }
     bool cuda_active() const; // a CUDA decoder holds the model (KV and DeltaNet state live in VRAM)
     // Draft side: the greedy continuation (up to k tokens) of ctx. Keeps its own cache between calls and
@@ -275,6 +276,32 @@ public:
     Result<size_t> save_state(const std::wstring& path) const;
     Result<size_t> load_state(const std::wstring& path);
     const std::vector<int32_t>& state_tokens() const { return state_tokens_; }
+
+    // Parallel sequences (several conversations generating at once). Each sequence has its own KV cache,
+    // DeltaNet state, token history, checkpoint and images; sequence 0 uses the model's own buffers, others are
+    // allocated on first use. select_seq makes one the current sequence, so prefill_prompt / generate / save work
+    // on it as usual. decode_batch runs one new token of several sequences in a single pass (their matmuls
+    // share one read of the weights) and returns each one's logits. CPU only (no CUDA whole-model decode, no
+    // looped adapter).
+    Result<void> select_seq(size_t i);
+    size_t current_seq() const { return cur_seq_; }
+    const std::vector<int32_t>& seq_tokens(size_t i) const;
+    bool seq_tokens_valid(size_t i) const;
+    void invalidate_seq(size_t i);
+    bool can_batch() const { return loaded_ && !cuda_active() && !loop_; }
+    bool seq_allocated(size_t i) const { return i == 0 || i == cur_seq_ || (i < seqs_.size() && seqs_[i].k); }
+    // Prompt tokens sequence i could keep for `ids` (see reusable_prefix).
+    size_t seq_reusable(size_t i, const std::vector<int32_t>& ids) const;
+    // Reads `ids` into the current sequence (keeping what it can, like generate), without sampling; logits() then
+    // holds the last position's logits. Returns the number of tokens kept from before.
+    Result<size_t> prefill(const std::vector<int32_t>& ids);
+    // One token appended to the current sequence through the regular decode path; logits() then holds its logits.
+    Result<void> decode_step(int32_t tok);
+    // The sampler set-up generate() does (DRY breakers, grammar token tables, end-of-generation tokens).
+    void prepare_sampling(SamplerParams& sp) const;
+    // logits: [seqs.size(), vocab]. Appends each token to its sequence's history.
+    Result<void> decode_batch(const std::vector<size_t>& seqs, const std::vector<int32_t>& tokens, std::vector<float>& logits);
+    uint64_t seq_bytes() const { return 2ull * n_kv_layers_ * kv_layer_bytes_ + uint64_t(n_recr_layers_) * (recr_s_layer_elems_ + recr_conv_layer_elems_) * sizeof(float); }
     // The same state as an in-memory blob (the file format), for keeping several conversations at hand.
     // allow_images: keep conversations that contain images (their tokens carry per-image ids). Only for blobs that
     // stay in this process; files refuse them, as the pictures themselves are not saved.
@@ -424,6 +451,32 @@ private:
     std::vector<float> spec_s_, spec_conv_;
     size_t spec_pos_ = 0;
     std::vector<ImageSpan> images_;  // images in the current prompt (see set_images)
+    struct SeqSlot {
+        uint8_t* k = nullptr;
+        uint8_t* v = nullptr;
+        float* s = nullptr;
+        float* conv = nullptr;
+        std::vector<uint8_t> kv_mem; // storage of sequences >= 1
+        std::vector<float> st_mem;
+        std::vector<int32_t> tokens;
+        bool tokens_valid = false;
+        std::vector<float> ckpt_s, ckpt_conv;
+        size_t ckpt_pos = 0;
+        std::vector<ImageSpan> images;
+    };
+    std::vector<SeqSlot> seqs_; // empty until a second sequence is used; seqs_[cur_seq_] is stale (live in members)
+    size_t cur_seq_ = 0;
+    struct RowSeq { // decode_batch: where row t's sequence keeps its state
+        uint8_t* k;
+        uint8_t* v;
+        float* s;
+        float* conv;
+        uint32_t pos;
+        const std::vector<ImageSpan>* images;
+    };
+    std::vector<RowSeq> rows_;
+    bool multi_ = false; // the layers run rows of different sequences (decode_batch)
+    static bool rope_position_in(const std::vector<ImageSpan>& images, size_t slot, uint32_t& t, uint32_t& h, uint32_t& w);
     int32_t image_pad_id_ = -1;      // <|image_pad|>
     // Rotary position(s) of cache slot `slot`: false = text (one position in t), true = image (t, h, w).
     bool rope_position(size_t slot, uint32_t& t, uint32_t& h, uint32_t& w) const;

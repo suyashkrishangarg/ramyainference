@@ -67,6 +67,7 @@ inline int WSAGetLastError() { return errno; }
 #include <cstring>
 #include <ctime>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <string_view>
@@ -272,16 +273,33 @@ public:
         cv_.notify_one();
         done.wait();
     }
+    // Parallel requests: after wake(), `idle` runs between jobs until it returns false (no more work).
+    void set_idle(std::function<bool()> idle) { idle_ = std::move(idle); }
+    void wake() {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            work_ = true;
+        }
+        cv_.notify_one();
+    }
     [[noreturn]] void serve_forever() { // on the model's thread
         for (;;) {
             std::packaged_task<void()> task;
             {
                 std::unique_lock<std::mutex> lock(mu_);
-                cv_.wait(lock, [&] { return !jobs_.empty(); });
-                task = std::move(jobs_.front());
-                jobs_.pop_front();
+                cv_.wait(lock, [&] { return !jobs_.empty() || work_; });
+                if (!jobs_.empty()) {
+                    task = std::move(jobs_.front());
+                    jobs_.pop_front();
+                } else {
+                    work_ = false;
+                }
             }
-            task();
+            if (task.valid()) { task(); continue; }
+            if (idle_ && idle_()) {
+                std::lock_guard<std::mutex> lock(mu_);
+                work_ = true;
+            }
         }
     }
 
@@ -289,6 +307,8 @@ private:
     std::mutex mu_;
     std::condition_variable cv_;
     std::deque<std::packaged_task<void()>> jobs_;
+    bool work_ = false;
+    std::function<bool()> idle_;
 };
 
 struct ServerState {
@@ -303,8 +323,9 @@ struct ServerState {
     ModelThread model_thread;
     std::string model_id;
     std::atomic<uint64_t> req_counter{0};
-    std::mutex engine_mu;          // one generation (or tokenizer call) at a time
-    std::atomic<bool> busy{false}; // a generation is running (for /slots and Stop)
+    std::mutex engine_mu;          // one generation at a time (unless the engine takes parallel requests)
+    std::atomic<int> busy{0};      // requests in progress (for /slots and Stop; no model switch while > 0)
+    int parallel = -1;             // --parallel
     std::atomic<bool> end_reasoning{false}; // "Skip reasoning": close the thinking and answer now
     // /v1/responses: the conversations of recent responses, for previous_response_id (the oldest are forgotten).
     std::mutex responses_mu;
@@ -437,9 +458,19 @@ std::string model_key(const std::string& name) {
     return n;
 }
 
+// Lets the loaded engine generate several requests at once (--parallel), where it can.
+void setup_parallel(ServerState& st) {
+    if (!st.engine || st.parallel == 0 || st.parallel == 1) return;
+    const size_t n = st.parallel < 0 ? 4 : static_cast<size_t>(st.parallel);
+    if (st.engine->enable_parallel(n, [&st] { st.model_thread.wake(); }))
+        std::fprintf(stderr, "[serve] up to %zu requests are generated at once\n", n);
+    else if (st.parallel > 1)
+        std::fprintf(stderr, "[serve] --parallel: this model (or its settings) handles one request at a time\n");
+}
+
 // Switches to the model a request names, if it is another model in the models folder (by file name, or by
 // its `ramyainfer pull` name). Unknown names keep the loaded model: many apps send a fixed name.
-// Runs on the model thread, so no generation is in progress.
+// Runs on the model thread; refuses while parallel requests are still using the current model.
 Result<void> ensure_model(ServerState& st, const std::string& requested) {
     if (!st.allow_switch || requested.empty()) return {};
     const std::string want = model_key(requested);
@@ -452,6 +483,8 @@ Result<void> ensure_model(ServerState& st, const std::string& requested) {
         if (k == want || (!cat_key.empty() && k == cat_key)) { target = m.path; break; }
     }
     if (target.empty() || model_key(target) == model_key(narrow_utf8(st.engine_opts.model_path))) return {};
+    if (st.busy > 0)
+        return fail("cannot switch to '" + requested + "' while other requests use " + st.model_id + "; try again when they finish");
     std::fprintf(stderr, "[serve] switching model: %s -> %s\n", st.model_id.c_str(), model_stem(target).c_str());
     std::unique_lock<std::shared_mutex> lk(st.model_mu);
     st.engine = nullptr;
@@ -465,6 +498,7 @@ Result<void> ensure_model(ServerState& st, const std::string& requested) {
         if (auto back = load_chat_engine(st.engine_opts)) {
             st.owned = std::move(*back);
             st.engine = st.owned.get();
+            setup_parallel(st);
         }
         return fail("cannot load model '" + requested + "': " + er.error().message);
     }
@@ -472,6 +506,7 @@ Result<void> ensure_model(ServerState& st, const std::string& requested) {
     st.engine = st.owned.get();
     st.engine_opts = eo;
     st.model_id = model_stem(target);
+    setup_parallel(st);
     std::fprintf(stderr, "[serve] %s\n", st.engine->description().c_str());
     return {};
 }
@@ -517,8 +552,8 @@ size_t drop_old_turns(std::vector<ChatMessage>& cm, size_t limit, const Tokenize
     return dropped;
 }
 
-void handle_generate(SOCKET s, ServerState& st, const JsonValue& body, bool chat, Api api = Api::OpenAI,
-                     bool template_only = false) {
+void handle_generate_on(SOCKET s, ServerState& st, const JsonValue& body, bool chat, Api api, bool template_only,
+                        const Result<void>& switched) {
     const bool ollama = api == Api::OllamaChat || api == Api::OllamaGenerate;
     const bool alt = api == Api::Anthropic || api == Api::Responses;
     const AltApi alt_api = api == Api::Anthropic ? AltApi::Anthropic : AltApi::Responses;
@@ -527,19 +562,13 @@ void handle_generate(SOCKET s, ServerState& st, const JsonValue& body, bool chat
         else if (alt) send_response(so, code, status, alt_error_json(alt_api, code, msg));
         else winfer::send_error(so, code, status, msg);
     };
-    if (auto sw = ensure_model(st, get_str(body, "model")); !sw) {
-        send_error(s, 404, "Not Found", sw.error().message);
+    if (!switched) {
+        send_error(s, 404, "Not Found", switched.error().message);
         return;
     }
     if (!st.engine) { send_error(s, 503, "Service Unavailable", "no model is loaded"); return; }
-    std::shared_lock<std::shared_mutex> model_lock(st.model_mu);
-    std::lock_guard<std::mutex> lock(st.engine_mu);
-    struct BusyFlag {
-        std::atomic<bool>& b;
-        explicit BusyFlag(std::atomic<bool>& x) : b(x) { b = true; }
-        ~BusyFlag() { b = false; }
-    } busy_flag(st.busy);
     ChatEngine& engine = *st.engine;
+    const bool par = engine.parallel() > 0; // on a connection thread: model-thread work goes through run()
     const Tokenizer& tok = engine.tokenizer();
     const ChatStyle style = engine.style();
 
@@ -682,7 +711,9 @@ void handle_generate(SOCKET s, ServerState& st, const JsonValue& body, bool chat
         }
         std::vector<VisionImage> enc;
         for (const std::string& bytes : images) {
-            auto r = engine.encode_image(bytes);
+            Result<VisionImage> r = fail("");
+            if (par) st.model_thread.run([&] { r = engine.encode_image(bytes); });
+            else r = engine.encode_image(bytes);
             if (!r) { send_error(s, 400, "Bad Request", r.error().message); return; }
             image_ms += r->encode_ms;
             enc.push_back(std::move(*r));
@@ -1170,12 +1201,40 @@ std::string props_json(const ServerState& st) {
     return j;
 }
 
+// A generation request. A model switch (if the request names another model) is done on the model thread; then
+// the request runs on this connection thread if the engine takes parallel requests, else on the model thread.
+void handle_generate(SOCKET s, ServerState& st, const JsonValue& body, bool chat, Api api = Api::OpenAI,
+                     bool template_only = false) {
+    struct Busy {
+        std::atomic<int>& b;
+        explicit Busy(std::atomic<int>& x) : b(x) { ++b; }
+        ~Busy() { --b; }
+    };
+    Result<void> sw;
+    bool par = false;
+    std::optional<Busy> busy; // counted in the same model-thread job as the switch, so none can come in between
+    st.model_thread.run([&] {
+        sw = ensure_model(st, get_str(body, "model"));
+        par = sw && st.engine && st.engine->parallel() > 0;
+        if (par) { busy.emplace(st.busy); return; }
+        // one request at a time: all of it runs here
+        Busy b(st.busy);
+        std::shared_lock<std::shared_mutex> model_lock(st.model_mu);
+        std::lock_guard<std::mutex> lock(st.engine_mu);
+        handle_generate_on(s, st, body, chat, api, template_only, sw);
+    });
+    if (!par) return;
+    std::shared_lock<std::shared_mutex> model_lock(st.model_mu);
+    handle_generate_on(s, st, body, chat, api, template_only, sw);
+}
+
 // llama-server's slot persistence: POST /slots/0?action=save|restore|erase {"filename": "name.bin"}. Files live in
 // --slot-save-path; names with a path are refused. Runs on the model thread.
 void handle_slot_action(SOCKET s, ServerState& st, const std::string& action, const JsonValue& body) {
     std::shared_lock<std::shared_mutex> model_lock(st.model_mu);
     std::lock_guard<std::mutex> lock(st.engine_mu);
     if (!st.engine) { send_error(s, 503, "Service Unavailable", "no model is loaded"); return; }
+    if (st.busy > 0) { send_error(s, 503, "Service Unavailable", "requests are being generated; try again when they finish"); return; }
     using clock = std::chrono::steady_clock;
     const auto t0 = clock::now();
     auto ms = [&] { return std::chrono::duration<double, std::milli>(clock::now() - t0).count(); };
@@ -1419,11 +1478,11 @@ void handle_client(SOCKET s, ServerState& st) {
     } else if (req.method == "GET" && path == "/slots") {
         std::shared_lock<std::shared_mutex> lk(st.model_mu);
         send_response(s, 200, "OK", "[{\"id\":0,\"n_ctx\":" + std::to_string(st.engine ? st.engine->context() : 0) +
-                                    ",\"speculative\":false,\"is_processing\":" + (st.busy ? "true" : "false") + "}]");
+                                    ",\"speculative\":false,\"is_processing\":" + (st.busy > 0 ? "true" : "false") + "}]");
     } else if (req.method == "POST" && (path == "/v1/completions" || path == "/completions" || path == "/completion")) {
-        st.model_thread.run([&] { with_json(s, req, [&](const JsonValue& b) { handle_generate(s, st, b, false); }); });
+        with_json(s, req, [&](const JsonValue& b) { handle_generate(s, st, b, false); });
     } else if (req.method == "POST" && (path == "/v1/chat/completions" || path == "/chat/completions")) {
-        st.model_thread.run([&] { with_json(s, req, [&](const JsonValue& b) { handle_generate(s, st, b, true); }); });
+        with_json(s, req, [&](const JsonValue& b) { handle_generate(s, st, b, true); });
     } else if (req.method == "POST" && (path == "/slots/0" || path == "/slots/0/")) {
         const size_t a = req.path.find("action=");
         const std::string action = a == std::string::npos ? "" : req.path.substr(a + 7, req.path.find('&', a) - a - 7);
@@ -1431,9 +1490,7 @@ void handle_client(SOCKET s, ServerState& st) {
         if (!jr) send_error(s, 400, "Bad Request", "invalid JSON body");
         else st.model_thread.run([&] { handle_slot_action(s, st, action, *jr); });
     } else if (req.method == "POST" && path == "/apply-template") {
-        st.model_thread.run([&] {
-            with_json(s, req, [&](const JsonValue& b) { handle_generate(s, st, b, true, Api::OpenAI, true); });
-        });
+        with_json(s, req, [&](const JsonValue& b) { handle_generate(s, st, b, true, Api::OpenAI, true); });
     } else if (req.method == "POST" && (path == "/api/chat" || path == "/api/generate")) {
         auto jr = parse_json(req.body);
         if (!jr) {
@@ -1442,7 +1499,7 @@ void handle_client(SOCKET s, ServerState& st) {
             const bool is_chat = path == "/api/chat";
             bool as_chat = true;
             const JsonValue body = ollama_to_openai(*jr, is_chat, as_chat);
-            st.model_thread.run([&] { handle_generate(s, st, body, as_chat, is_chat ? Api::OllamaChat : Api::OllamaGenerate); });
+            handle_generate(s, st, body, as_chat, is_chat ? Api::OllamaChat : Api::OllamaGenerate);
         }
     } else if (req.method == "POST" && (path == "/v1/messages" || path == "/v1/messages/count_tokens")) {
         auto jr = parse_json(req.body);
@@ -1451,7 +1508,7 @@ void handle_client(SOCKET s, ServerState& st) {
             send_response(s, 400, "Bad Request", alt_error_json(AltApi::Anthropic, 400, body.error().message));
         } else {
             const bool count = path == "/v1/messages/count_tokens";
-            st.model_thread.run([&] { handle_generate(s, st, *body, true, Api::Anthropic, count); });
+            handle_generate(s, st, *body, true, Api::Anthropic, count);
         }
     } else if (req.method == "POST" && path == "/v1/responses") {
         auto jr = parse_json(req.body);
@@ -1468,7 +1525,7 @@ void handle_client(SOCKET s, ServerState& st) {
                          : Result<JsonValue>(fail("previous response '" + prev + "' not found (the server keeps the last 256)"));
         }
         if (!body) send_response(s, 400, "Bad Request", alt_error_json(AltApi::Responses, 400, body.error().message));
-        else st.model_thread.run([&] { handle_generate(s, st, *body, true, Api::Responses); });
+        else handle_generate(s, st, *body, true, Api::Responses);
     } else if (req.method == "GET" && (path == "/api/tags" || path == "/api/ps")) {
         std::shared_lock<std::shared_mutex> lk(st.model_mu);
         if (st.engine) send_response(s, 200, "OK", "{\"models\":[" + ollama_models_json(st, path == "/api/ps") + "]}");
@@ -1489,7 +1546,7 @@ void handle_client(SOCKET s, ServerState& st) {
         auto jr = parse_json(req.body);
         if (!jr || get_str(*jr, "action") != "reasoning_end") {
             send_error(s, 400, "Bad Request", "unknown control action (supported: reasoning_end)");
-        } else if (!st.busy) {
+        } else if (st.busy == 0) {
             send_response(s, 200, "OK", "{\"success\":false,\"message\":\"no active completion\"}");
         } else {
             st.end_reasoning = true;
@@ -1497,7 +1554,7 @@ void handle_client(SOCKET s, ServerState& st) {
         }
     } else if (req.method == "DELETE" && path == "/v1/stream") {
         std::shared_lock<std::shared_mutex> lk(st.model_mu);
-        if (st.busy && st.engine) st.engine->request_stop();
+        if (st.busy > 0 && st.engine) st.engine->request_stop();
         send_response(s, 200, "OK", "{\"success\":true}");
     } else if (req.method == "POST" && path == "/v1/streams/lookup") {
         send_response(s, 200, "OK", "[]"); // no resumable streams
@@ -1539,6 +1596,7 @@ int run_server(const ServeOptions& opt) {
     eo.mmproj = opt.mmproj;
     eo.cache_type = opt.cache_type;
     eo.loras = opt.loras;
+    if (opt.parallel > 1 && eo.draft == "auto") eo.draft = "off"; // a draft model works one request at a time
     std::fprintf(stderr, "Loading the model ...\n");
     auto er = load_chat_engine(eo);
     if (!er) {
@@ -1552,6 +1610,9 @@ int run_server(const ServeOptions& opt) {
     st.allow_switch = opt.allow_switch;
     st.slot_save_path = opt.slot_save_path;
     st.model_id = opt.model_id;
+    st.parallel = opt.parallel;
+    st.model_thread.set_idle([&st] { return st.engine && st.engine->pump(); });
+    setup_parallel(st);
     ChatEngine* engine = st.engine;
 
 #ifdef _WIN32
@@ -1620,6 +1681,7 @@ int cmd_serve(int argc, char** argv, bool web) {
         else if (a == "--cache-type" || a == "-ctk" || a == "-ctv" || a == "--cache-type-k" || a == "--cache-type-v") o.cache_type = next();
         else if (a == "--lora") o.loras.push_back(next());
         else if (a == "--lora-scaled") { std::string f = next(); o.loras.push_back(f + "=" + next()); }
+        else if (a == "--parallel" || a == "-np") o.parallel = std::atoi(next());
         else if (a == "--alias") o.model_id = next();
         else if (a == "--open") o.open_browser = true;
         else if (a == "--no-open") o.open_browser = false;
@@ -1627,7 +1689,7 @@ int cmd_serve(int argc, char** argv, bool web) {
         else if (a == "--slot-save-path") o.slot_save_path = next();
         else if (a == "-h" || a == "--help") {
             std::printf("ramyainfer %s [-m model] [--host 127.0.0.1] [--port 8080] [--ctx 4096] [-t threads]\n"
-                        "               [--gpu auto|cuda|vk|off] [--speculate] [--draft auto|off|PATH] [--cache-ram MB] [--mmproj auto|off|FILE] [--cache-type bf16|q8_0|q4_0] [--lora FILE[:scale]] [--alias name] [--%s] [--no-switch]\n"
+                        "               [--gpu auto|cuda|vk|off] [--speculate] [--draft auto|off|PATH] [--cache-ram MB] [--mmproj auto|off|FILE] [--cache-type bf16|q8_0|q4_0] [--lora FILE[:scale]] [--parallel N] [--alias name] [--%s] [--no-switch]\n"
                         "Without -m it uses the model in the 'models' folder (or asks which one).\n"
                         "A request naming another model in the 'models' folder (\"model\": \"Qwen3.5-2B-Q8_0\" or\n"
                         "\"qwen3.5-2b\") loads it in place of the current one; --no-switch keeps the first model.\n"

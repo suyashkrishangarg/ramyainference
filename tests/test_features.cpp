@@ -572,6 +572,91 @@ void test_logprobs() {
     std::printf("    PASS\n");
 }
 
+// Several conversations decoded together (decode_batch) must give what each gives alone.
+void test_parallel_decode() {
+    std::printf("[11] parallel conversations: batched decode == one at a time...\n");
+    const wchar_t* path = model_file(L"Qwen3.5-0.8B-Q8_0.packed");
+    if (!std::filesystem::exists(path)) {
+        std::printf("    SKIP: Qwen3.5-0.8B-Q8_0.packed not found\n");
+        return;
+    }
+    const char* prompts[3] = {"Count from one to twenty in words.", "Write a haiku about rain.",
+                              "List three uses of copper, one per line."};
+    for (KvCacheType kt : {KvCacheType::BF16, KvCacheType::Q8_0}) {
+        Qwen35RunConfig cfg;
+        cfg.max_context = 512;
+        cfg.gpu_mode = vk::GpuMode::Off;
+        cfg.kv_cache_type = kt;
+        Qwen35Model m;
+        auto lr = m.load(path, cfg);
+        CHECK(lr.has_value(), lr ? "" : lr.error().message.c_str());
+        const size_t K = 24;
+        std::vector<std::vector<int32_t>> ids(3), ref(3), got(3);
+        std::vector<std::vector<float>> ref_lp(3), got_lp(3);
+        for (int i = 0; i < 3; ++i) {
+            ids[i] = m.tokenizer().encode(std::string("<|im_start|>user\n") + prompts[i] +
+                                          "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n", true);
+            std::vector<TokenLogprob> lps;
+            SamplerParams sp;
+            sp.logprobs_out = &lps;
+            sp.logprobs_top = 1;
+            m.reset_state();
+            auto r = m.generate(ids[i], K, false, sp, [&](int32_t x) { ref[i].push_back(x); });
+            CHECK(r.has_value(), "reference generate");
+            for (const TokenLogprob& e : lps) ref_lp[i].push_back(e.logprob);
+        }
+        // Prefill each conversation in its own sequence (generate with one token = prefill + first pick).
+        std::vector<int32_t> next(3);
+        for (size_t i = 0; i < 3; ++i) {
+            CHECK(m.select_seq(i).has_value(), "select_seq");
+            m.reset_state();
+            std::vector<TokenLogprob> lps;
+            SamplerParams sp;
+            sp.logprobs_out = &lps;
+            sp.logprobs_top = 1;
+            auto r = m.generate(ids[i], 1, false, sp, [&](int32_t x) { next[i] = x; got[i].push_back(x); });
+            CHECK(r.has_value(), "prefill");
+            got_lp[i].push_back(lps.at(0).logprob);
+        }
+        CHECK(m.select_seq(0).has_value(), "select_seq 0");
+        const uint32_t V = m.tokenizer().vocab_size();
+        std::vector<float> logits;
+        for (size_t step = 1; step < K; ++step) {
+            std::vector<size_t> seqs;
+            std::vector<int32_t> toks;
+            for (size_t i = 0; i < 3; ++i) {
+                if (got[i].size() < ref[i].size() && got[i].back() != m.tokenizer().im_end_id()) {
+                    seqs.push_back(i);
+                    toks.push_back(next[i]);
+                }
+            }
+            if (seqs.empty()) break;
+            auto r = m.decode_batch(seqs, toks, logits);
+            CHECK(r.has_value(), r ? "" : r.error().message.c_str());
+            for (size_t row = 0; row < seqs.size(); ++row) {
+                const float* lg = logits.data() + row * V;
+                size_t best = 0;
+                for (size_t v = 1; v < V; ++v) if (lg[v] > lg[best]) best = v;
+                double mx = lg[best], sum = 0.0;
+                for (size_t v = 0; v < V; ++v) sum += std::exp(double(lg[v]) - mx);
+                next[seqs[row]] = static_cast<int32_t>(best);
+                got[seqs[row]].push_back(static_cast<int32_t>(best));
+                got_lp[seqs[row]].push_back(static_cast<float>(-std::log(sum)));
+            }
+        }
+        double worst = 0.0;
+        for (size_t i = 0; i < 3; ++i) {
+            CHECK(got[i] == ref[i], "batched tokens differ from the one-at-a-time tokens");
+            for (size_t k = 0; k < got_lp[i].size() && k < ref_lp[i].size(); ++k)
+                worst = (std::max)(worst, double(std::fabs(got_lp[i][k] - ref_lp[i][k])));
+            CHECK(m.seq_tokens(i).size() == ids[i].size() + got[i].size() - 1, "history = prompt + decoded tokens");
+        }
+        std::printf("    %s cache: 3 conversations x %zu tokens identical, max logprob diff %.2e\n", kv_cache_type_name(kt), K, worst);
+        CHECK(worst < 2e-3, "batched logprobs differ");
+    }
+    std::printf("    PASS\n");
+}
+
 void test_draft_model() {
     const wchar_t* tpath = model_file(L"Qwen3.5-0.8B-Q8_0.packed");
     const std::wstring dpath = std::filesystem::path(tpath).replace_filename(L"Qwen3.5-0.8B-Q4_K_M.packed").wstring();
@@ -727,6 +812,7 @@ int main() {
     test_logprobs();
     test_draft_model();
     test_vision();
+    test_parallel_decode();
     std::printf("=== ALL FEATURE TESTS PASSED ===\n");
     return 0;
 }

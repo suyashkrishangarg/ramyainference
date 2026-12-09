@@ -1,14 +1,20 @@
 // Tests for the chat layer: tool-call parsing (Qwen3.5 XML with schema-typed values, Qwen3 JSON, Inkling),
 // chat-template trait detection, prompt rendering of tool conversations, and the streaming reply parser
-// splitting thinking / answer / tool calls on a real tokenizer (when the Qwen3.5 0.8B model is present).
+// splitting thinking / answer / tool calls on a real tokenizer (when the Qwen3.5 0.8B model is present), and
+// parallel requests (several generate() calls at once give what each gives alone).
 #include "test_paths.hpp"
 #include "app/engine.hpp"
 #include "core/json_min.hpp"
 
+#include <atomic>
+#include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace winfer;
@@ -163,6 +169,96 @@ void test_reply_parser() {
     std::printf("    PASS\n");
 }
 
+void test_parallel_engine() {
+    const wchar_t* path = model_file(L"Qwen3.5-0.8B-Q8_0.packed");
+    if (!std::filesystem::exists(path)) {
+        std::printf("[5] SKIP: Qwen3.5-0.8B-Q8_0.packed not found\n");
+        return;
+    }
+    std::printf("[5] parallel requests: five at once (three sequences) == each alone; a stop ends only its own...\n");
+    EngineOptions o;
+    o.model_path = path;
+    o.max_context = 512;
+    o.gpu_mode = vk::GpuMode::Off;
+    o.draft = "off";
+    o.mmproj = "off";
+    auto e = load_chat_engine(o);
+    CHECK(e.has_value(), e ? "" : e.error().message.c_str());
+    ChatEngine& eng = **e;
+    const char* prompts[5] = {"Count from one to twenty in words.", "Write a haiku about rain.",
+                              "List three uses of copper, one per line.", "Say hello in five languages.",
+                              "Describe a cat in two sentences."};
+    const size_t K = 20, kStopAt = 5; // request 3 stops itself after 5 tokens
+    std::vector<std::vector<int32_t>> ids(5), ref(5), got(5);
+    std::vector<std::vector<float>> ref_lp(5), got_lp(5);
+    auto params = [](int i, std::vector<TokenLogprob>* lp) {
+        SamplerParams sp;
+        sp.logprobs_out = lp;
+        sp.logprobs_top = 1;
+        if (i == 1) { sp.repeat_penalty = 1.3f; sp.repeat_last_n = 32; } // penalties read each request's history
+        return sp;
+    };
+    for (int i = 0; i < 5; ++i) {
+        ids[i] = eng.tokenizer().encode(render_chat(eng.style(), {{"user", prompts[i]}}, Reasoning::Off), true);
+        std::vector<TokenLogprob> lps;
+        eng.clear_state();
+        auto r = eng.generate(ids[i], K, params(i, &lps), [&](int32_t t) { ref[i].push_back(t); });
+        CHECK(r.has_value(), "reference generate");
+        for (const TokenLogprob& x : lps) ref_lp[i].push_back(x.logprob);
+    }
+    std::mutex mu;
+    std::condition_variable cv;
+    bool work = false, quit = false;
+    CHECK(eng.enable_parallel(3, [&] { std::lock_guard<std::mutex> l(mu); work = true; cv.notify_one(); }),
+          "the 0.8B model takes parallel requests");
+    std::thread model_thread([&] {
+        for (;;) {
+            std::unique_lock<std::mutex> l(mu);
+            cv.wait(l, [&] { return work || quit; });
+            if (!work) return;
+            work = false;
+            l.unlock();
+            while (eng.pump()) {}
+        }
+    });
+    std::vector<std::thread> users;
+    std::vector<EngineResult> res(5);
+    std::atomic<int> failures{0};
+    for (int i = 0; i < 5; ++i)
+        users.emplace_back([&, i] {
+            std::vector<TokenLogprob> lps;
+            auto r = eng.generate(ids[i], K, params(i, &lps), [&](int32_t t) {
+                got[i].push_back(t);
+                if (i == 3 && got[i].size() == kStopAt) eng.request_stop();
+            });
+            if (!r) { ++failures; return; }
+            res[i] = *r;
+            for (const TokenLogprob& x : lps) got_lp[i].push_back(x.logprob);
+        });
+    for (auto& t : users) t.join();
+    {
+        std::lock_guard<std::mutex> l(mu);
+        quit = true;
+    }
+    cv.notify_one();
+    model_thread.join();
+    CHECK(failures == 0, "parallel generate failed");
+    float max_d = 0.0f;
+    for (int i = 0; i < 5; ++i) {
+        if (i == 3) {
+            CHECK(got[i].size() == kStopAt && std::equal(got[i].begin(), got[i].end(), ref[i].begin()),
+                  "a stopped request ends after the token it stopped on");
+            continue;
+        }
+        CHECK(got[i] == ref[i], "parallel tokens == one request at a time");
+        CHECK(res[i].generated_tokens == got[i].size() && res[i].prompt_tokens == ids[i].size(), "result counts");
+        CHECK(got_lp[i].size() == ref_lp[i].size(), "one logprob per token");
+        for (size_t k = 0; k < got_lp[i].size(); ++k) max_d = (std::max)(max_d, std::fabs(got_lp[i][k] - ref_lp[i][k]));
+    }
+    CHECK(max_d < 1e-3f, "logprobs match");
+    std::printf("    PASS (max logprob difference %.2g)\n", max_d);
+}
+
 } // namespace
 
 int main() {
@@ -172,6 +268,7 @@ int main() {
     test_parse_json_forms();
     test_traits_and_render();
     test_reply_parser();
+    test_parallel_engine();
     std::printf("=== ALL CHAT TESTS PASSED ===\n");
     return 0;
 }

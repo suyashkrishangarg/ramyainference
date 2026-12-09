@@ -412,7 +412,8 @@ the thinking is free text and the rule starts after it.
 Options: `--host` (default `127.0.0.1`), `--port` (8080), `--ctx`, `-t`, `--gpu`, `--speculate`, `--draft` (as in
 `chat`; replies then report `draft_n` and `draft_n_accepted` in `timings`), `--cache-ram <MB>`, `--mmproj`,
 `--cache-type`, `--lora` (as in `chat`; a model switch keeps them, and fails with a message if the adapter does
-not fit the new model), `--alias <name>`,
+not fit the new model), `--parallel <N>` (`-np`; how many requests are generated at once, default 4, `1` = one
+at a time; see below), `--alias <name>`,
 `--open` / `--no-open` (open the browser; `web` = `serve --open`), `--no-switch`, `--slot-save-path <folder>`
 (where saved conversations go, default `sessions`).
 
@@ -427,10 +428,29 @@ good chunk at once rather than one message per request, so the following request
 Responses say how many messages were left out (`timings.dropped_messages`). On Qwen3.5-0.8B with `--ctx 1024`,
 a 14-turn chat ran to the end; 11 of the 14 requests re-used the cache.
 
-**Several conversations at once.** When two apps (or two people) take turns talking to the same server, each
-request usually belongs to a different conversation. The server keeps the other conversations' memory in RAM
-(up to `--cache-ram` MB, default 2048; `0` turns it off) and switches to the right one in a few milliseconds, so
-every follow-up only reads what is new. Three interleaved 3-turn chats on Qwen3.5-2B: the third message of each
+**Several people (or apps) at once.** Up to 4 requests are answered at the same time (`--parallel N` changes
+the number). The model reads its weights once per step for all of them together, so the total speed goes up a
+lot while each person's reply gets somewhat slower. Measured on Qwen3.5-4B Q4_K_M (i5-13420H, 96-token replies):
+
+| requests at once | ramyainfer, total tokens/s | llama-server `-np 8`, total tokens/s |
+|---|---|---|
+| 1 | 14.3 | 12.2 |
+| 2 | 24.0 | 14.2 |
+| 4 | 37.0 | 19.0 |
+| 8 (with `--parallel 8`) | 42.4 | 18.3 |
+
+The replies are exactly the ones each request gets alone (same words, same probabilities; checked with greedy
+decoding, repetition penalties, stop words and `logprobs`). One request alone runs at full speed. Stopping one
+(closing its connection, or a stop word) does not affect the others. A long prompt is read in pieces of 512
+tokens, so the replies already running keep going meanwhile. Each extra request needs its own conversation
+memory (the size of the KV cache for `--ctx`); it is only started while at least 1 GB of RAM stays free, and
+requests beyond the limit wait their turn. Turned off automatically (one at a time) with a draft model, CUDA
+whole-model mode or a looped adapter; `--parallel 2` or more turns off the automatic draft model.
+
+**Several conversations take turns.** When two apps (or two people) take turns talking to the same server, each
+request usually belongs to a different conversation. Each of the `--parallel` places keeps its conversation, and
+the server keeps more conversations' memory in RAM (up to `--cache-ram` MB, default 2048; `0` turns it off) and
+switches to the right one in a few milliseconds, so every follow-up only reads what is new. Three interleaved 3-turn chats on Qwen3.5-2B: the third message of each
 re-used 90-97 of about 175 prompt tokens instead of 0 (prompt time 1.8 s -> 0.85 s), with identical answers.
 Conversations are only kept while at least 1 GB of RAM stays free; `POST /slots/0?action=erase` forgets them all.
 
@@ -485,8 +505,7 @@ Server-Sent Events ending with `data: [DONE]`; the last chunk carries `timings` 
 timings, and `"return_progress": true` adds `prompt_progress` (llama-server extensions the web UI uses). Assistant messages may include `reasoning_content`; for Inkling it is
 put back into the prompt so the conversation prefix matches what was generated and the KV cache is reused.
 
-Replies are generated one at a time (other requests are answered meanwhile); closing the connection stops
-generation. There is no authentication: keep the
+Up to `--parallel` replies are generated at once (see above); closing the connection stops that reply. There is no authentication: keep the
 default `127.0.0.1` unless you trust the network (`--host 0.0.0.0` exposes it to the whole network).
 
 Any OpenAI-compatible app can use it with base URL `http://127.0.0.1:8080/v1` and any API key.

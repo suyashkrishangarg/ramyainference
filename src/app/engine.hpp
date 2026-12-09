@@ -98,6 +98,14 @@ public:
     }
     virtual void clear_state() {}
 
+    // Several requests at once (serve --parallel). enable_parallel(n, wake) turns it on for up to n requests
+    // (false: this model cannot). From then on generate() may be called on any thread: each call queues its
+    // request and waits for its own tokens, and request_stop() from inside on_token ends only that request.
+    // The model's own thread does the work: after wake() it calls pump() until pump() returns false.
+    virtual bool enable_parallel(size_t /*n*/, std::function<void()> /*wake*/) { return false; }
+    virtual size_t parallel() const { return 0; }
+    virtual bool pump() { return false; }
+
     // Image input. can_see_images(): a vision projector was found for this model. encode_image(): decode and
     // encode one image file (PNG/JPEG/...). place_images(): the prompt has one <|image_pad|> per image, in order;
     // returns the prompt with each expanded to the image's size, and the next generate() uses the images.

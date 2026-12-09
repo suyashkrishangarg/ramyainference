@@ -6,8 +6,13 @@
 #include "models/inkling2.hpp"
 #include "models/qwen35.hpp"
 
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cwctype>
+#include <deque>
+#include <mutex>
 #include <filesystem>
 #include <string_view>
 
@@ -61,6 +66,38 @@ Result<ModelHeader> read_header(const std::wstring& path) {
     return h;
 }
 
+// A request of a parallel engine (QwenEngine::enable_parallel). The connection thread waits on `out`; the model
+// thread fills it.
+struct ParTask {
+    // set by the caller
+    std::vector<int32_t> ids, view; // view: the ids as the cache records them (image positions get image ids)
+    std::vector<Qwen35Model::ImageSpan> images;
+    size_t max_new = 0;
+    SamplerParams sp;
+    std::atomic<bool> stop{false};
+    // model thread
+    std::unique_ptr<Sampler> sampler;
+    std::vector<TokenLogprob> lp; // log-probabilities of the token being sampled
+    int seq = -1;
+    size_t done_ids = 0;  // prompt tokens read so far
+    bool started = false, decoding = false;
+    int32_t next = 0;     // the last sampled token, fed in the next step
+    size_t sampled = 0;
+    std::chrono::steady_clock::time_point t0, t_first;
+    EngineResult er;
+    // shared (mu)
+    struct Msg { int32_t tok; std::vector<TokenLogprob> lps; };
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<Msg> out;
+    bool done = false;
+    std::string error;
+};
+// The request whose generate() runs on this thread (so request_stop() from its on_token ends only that one).
+thread_local ParTask* tl_task = nullptr;
+// Images placed by place_images() for this thread's next generate().
+thread_local std::vector<Qwen35Model::ImageSpan> tl_images;
+
 class QwenEngine final : public ChatEngine {
 public:
     Result<void> load(const EngineOptions& o, const std::string& arch, const std::string& tmpl) {
@@ -95,19 +132,32 @@ public:
     const Tokenizer& tokenizer() const override { return model_.tokenizer(); }
     uint32_t context() const override { return model_.run_config().max_context; }
     std::string description() const override { return desc_; }
-    void request_stop() override { model_.request_stop(); }
+    void request_stop() override {
+        if (tl_task) { tl_task->stop = true; return; }
+        model_.request_stop();
+        if (par_n_) {
+            std::lock_guard<std::mutex> lk(par_mu_);
+            for (ParTask* t : all_) t->stop = true;
+        }
+    }
     Result<size_t> save_state(const std::wstring& path) const override { return model_.save_state(path); }
     Result<std::vector<int32_t>> load_state(const std::wstring& path) override {
         auto r = model_.load_state(path);
         if (!r) return r.error();
         return model_.state_tokens();
     }
-    void clear_state() override { model_.reset_state(); stash_.clear(); stash_bytes_ = 0; }
+    void clear_state() override {
+        for (size_t i = 0; i < par_n_; ++i) model_.invalidate_seq(i);
+        model_.reset_state();
+        stash_.clear();
+        stash_bytes_ = 0;
+    }
     Result<EngineResult> generate(const std::vector<int32_t>& ids, size_t max_new, const SamplerParams& sp,
                                   const std::function<void(int32_t)>& on_token) override {
+        if (par_n_) return generate_parallel(ids, max_new, sp, on_token);
         EngineResult er;
-        if (auto r = model_.set_images(std::move(pending_images_)); !r) { pending_images_.clear(); return r.error(); }
-        pending_images_.clear();
+        if (auto r = model_.set_images(std::move(tl_images)); !r) { tl_images.clear(); return r.error(); }
+        tl_images.clear();
         pick_conversation(ids);
         auto gr = model_.generate(ids, max_new, speculate_, sp, [&](int32_t t) {
             if (is_end_token(t)) { er.ended_turn = true; return; }
@@ -237,6 +287,247 @@ private:
     }
 
 public:
+    bool enable_parallel(size_t n, std::function<void()> wake) override {
+        if (n < 2 || !model_.can_batch() || draft_) return false;
+        par_n_ = n;
+        wake_ = std::move(wake);
+        slots_.assign(n, Slot{});
+        return true;
+    }
+    size_t parallel() const override { return par_n_; }
+
+    // One round of the model thread's work: start waiting requests on free sequences, read one piece of one
+    // prompt, then one token for every request that is generating (all in one batched pass).
+    bool pump() override {
+        if (!par_n_) return false;
+        {
+            std::lock_guard<std::mutex> lk(par_mu_);
+            while (!queue_.empty() && active_.size() < par_n_) {
+                const int s = pick_slot(queue_.front()->view);
+                if (s < 0) break;
+                std::shared_ptr<ParTask> t = std::move(queue_.front());
+                queue_.pop_front();
+                t->seq = s;
+                slots_[s].busy = true;
+                active_.push_back(std::move(t));
+            }
+        }
+        for (auto& t : active_)
+            if (!t->decoding && !t->done) { prefill_piece(*t); break; }
+        decode_round();
+        for (size_t i = 0; i < active_.size();) {
+            if (active_[i]->done) active_.erase(active_.begin() + static_cast<ptrdiff_t>(i));
+            else ++i;
+        }
+        std::lock_guard<std::mutex> lk(par_mu_);
+        return !active_.empty() || !queue_.empty();
+    }
+
+private:
+    static constexpr size_t kPiece = 512; // prompt tokens read per round while others are generating
+    struct Slot { bool busy = false; bool dead = false; uint64_t used = 0; };
+
+    Result<EngineResult> generate_parallel(const std::vector<int32_t>& ids, size_t max_new, const SamplerParams& sp,
+                                           const std::function<void(int32_t)>& on_token) {
+        auto t = std::make_shared<ParTask>();
+        t->images = std::move(tl_images);
+        tl_images.clear();
+        if (ids.empty()) return fail("Prompt cannot be empty");
+        if (ids.size() + max_new > context()) return fail("Prompt + max_new_tokens exceeds max_context");
+        t->ids = ids;
+        t->view = Qwen35Model::cache_view_of(t->images, ids);
+        t->max_new = max_new;
+        t->sp = sp;
+        std::vector<TokenLogprob>* caller_lp = sp.logprobs_out;
+        t->sp.logprobs_out = caller_lp ? &t->lp : nullptr;
+        {
+            std::lock_guard<std::mutex> lk(par_mu_);
+            queue_.push_back(t);
+            all_.push_back(t.get());
+        }
+        wake_();
+        struct Current {
+            ParTask* prev;
+            explicit Current(ParTask* x) : prev(tl_task) { tl_task = x; }
+            ~Current() { tl_task = prev; }
+        } current(t.get());
+        size_t delivered = 0;
+        bool ended = false;
+        for (;;) {
+            std::deque<ParTask::Msg> got;
+            bool done;
+            {
+                std::unique_lock<std::mutex> lk(t->mu);
+                t->cv.wait(lk, [&] { return !t->out.empty() || t->done; });
+                got.swap(t->out);
+                done = t->done;
+            }
+            for (ParTask::Msg& m : got) {
+                if (t->stop || ended) break; // ends after the token being reported, as generate() does
+                if (caller_lp) for (TokenLogprob& e : m.lps) caller_lp->push_back(std::move(e));
+                if (is_end_token(m.tok)) { ended = true; break; }
+                ++delivered;
+                if (on_token) on_token(m.tok);
+            }
+            if (done) break;
+        }
+        {
+            std::lock_guard<std::mutex> lk(par_mu_);
+            std::erase(all_, t.get());
+        }
+        if (!t->error.empty()) return fail(t->error);
+        EngineResult er = t->er;
+        er.generated_tokens = delivered;
+        er.ended_turn = ended;
+        return er;
+    }
+
+    // A free sequence for a prompt: the one that already holds the most of it, else one never used (while RAM
+    // allows another cache), else the least recently used. -1: none free.
+    int pick_slot(const std::vector<int32_t>& view) {
+        int best = -1;
+        size_t best_reuse = 0;
+        bool best_fresh = false;
+        uint64_t best_used = 0;
+        for (size_t i = 0; i < par_n_; ++i) {
+            const Slot& s = slots_[i];
+            if (s.busy || s.dead) continue;
+            const bool allocated = model_.seq_allocated(i);
+            if (!allocated && available_ram_bytes() < model_.seq_bytes() + (1ull << 30)) continue;
+            const size_t r = model_.seq_reusable(i, view);
+            const bool fresh = !allocated;
+            bool better = best < 0 || r > best_reuse;
+            if (!better && r == best_reuse) {
+                if (fresh != best_fresh) better = fresh;
+                else better = s.used < best_used;
+            }
+            if (better) { best = static_cast<int>(i); best_reuse = r; best_fresh = fresh; best_used = s.used; }
+        }
+        if (best >= 0 && !model_.seq_allocated(static_cast<size_t>(best))) {
+            if (!model_.select_seq(static_cast<size_t>(best))) { // not enough memory after all
+                slots_[best].dead = true;
+                return pick_slot(view);
+            }
+        }
+        return best;
+    }
+
+    void deliver(ParTask& t, int32_t tok) {
+        ParTask::Msg m{tok, {}};
+        if (!t.lp.empty()) { m.lps = std::move(t.lp); t.lp.clear(); }
+        std::lock_guard<std::mutex> lk(t.mu);
+        t.out.push_back(std::move(m));
+        t.cv.notify_one();
+    }
+    void finish(ParTask& t, const std::string& error = {}) {
+        if (t.done) return;
+        const auto now = std::chrono::steady_clock::now();
+        if (t.decoding) {
+            t.er.decode_ms = std::chrono::duration<double, std::milli>(now - t.t_first).count();
+            if (t.er.decode_ms > 0.0 && t.sampled > 1) t.er.decode_tps = (t.sampled - 1) * 1000.0 / t.er.decode_ms;
+        }
+        if (t.seq >= 0) {
+            slots_[t.seq].busy = false;
+            slots_[t.seq].used = ++tick_;
+            if (!error.empty()) model_.invalidate_seq(static_cast<size_t>(t.seq));
+        }
+        std::lock_guard<std::mutex> lk(t.mu);
+        t.error = error;
+        t.done = true;
+        t.cv.notify_one();
+    }
+    // After a sampled token: hand it over and decide whether the request goes on.
+    void after_sample(ParTask& t, int32_t tok) {
+        ++t.sampled;
+        t.next = tok;
+        deliver(t, tok);
+        if (is_end_token(tok) || t.sampled >= t.max_new || t.stop ||
+            t.ids.size() + t.sampled > context()) // the next step would not fit
+            finish(t);
+    }
+
+    void prefill_piece(ParTask& t) {
+        if (t.stop) { finish(t); return; }
+        if (auto r = model_.select_seq(static_cast<size_t>(t.seq)); !r) { finish(t, r.error().message); return; }
+        if (!t.started) {
+            t.started = true;
+            t.t0 = std::chrono::steady_clock::now();
+            if (auto r = model_.set_images(t.images); !r) { finish(t, r.error().message); return; }
+            // A sequence taken over by another conversation: keep its old one in RAM (--cache-ram), or bring back
+            // a stored one that serves more of this prompt.
+            pick_conversation(t.ids);
+            model_.prepare_sampling(t.sp);
+            t.sampler = std::make_unique<Sampler>(t.sp);
+            t.sampler->set_history(t.ids.data(), t.ids.size());
+            t.done_ids = model_.seq_reusable(static_cast<size_t>(t.seq), t.view);
+            t.er.reused_tokens = t.done_ids;
+            t.er.prompt_tokens = t.ids.size();
+        }
+        // Long prompts are read in pieces so the requests already generating keep going between them.
+        size_t end = t.ids.size();
+        if (t.images.empty() && end - t.done_ids > kPiece + kPiece / 2) end = t.done_ids + kPiece;
+        const std::vector<int32_t> part(t.ids.begin(), t.ids.begin() + static_cast<ptrdiff_t>(end));
+        auto r = model_.prefill(part);
+        if (!r) { finish(t, r.error().message); return; }
+        t.done_ids = end;
+        if (end < t.ids.size()) return;
+        const auto now = std::chrono::steady_clock::now();
+        t.er.prefill_ms = std::chrono::duration<double, std::milli>(now - t.t0).count();
+        if (t.er.prefill_ms > 0.0) t.er.prefill_tps = t.ids.size() * 1000.0 / t.er.prefill_ms;
+        t.t_first = now;
+        t.decoding = true;
+        const int32_t tok = static_cast<int32_t>(t.sampler->sample(model_.logits(), model_.config().vocab_size, t.ids.size()));
+        after_sample(t, tok);
+    }
+
+    void decode_round() {
+        std::vector<ParTask*> rows;
+        for (auto& t : active_) {
+            if (!t->decoding || t->done) continue;
+            if (t->stop) { finish(*t); continue; }
+            rows.push_back(t.get());
+        }
+        if (rows.empty()) return;
+        const size_t V = model_.config().vocab_size;
+        std::vector<size_t> seqs;
+        std::vector<int32_t> toks;
+        for (ParTask* t : rows) {
+            const uint64_t pos = t->ids.size() + t->sampled - 1; // where t->next goes
+            t->sampler->note(pos, t->next);
+            seqs.push_back(static_cast<size_t>(t->seq));
+            toks.push_back(t->next);
+        }
+        const float* lg = nullptr;
+        if (rows.size() == 1) { // one request: the regular decode path
+            Result<void> r = model_.select_seq(seqs[0]);
+            if (r) r = model_.decode_step(toks[0]);
+            if (!r) { finish(*rows[0], r.error().message); return; }
+            lg = model_.logits();
+        } else {
+            if (auto r = model_.decode_batch(seqs, toks, batch_logits_); !r) {
+                for (ParTask* t : rows) finish(*t, r.error().message);
+                return;
+            }
+            lg = batch_logits_.data();
+        }
+        for (size_t i = 0; i < rows.size(); ++i) {
+            ParTask& t = *rows[i];
+            const uint64_t pos = t.ids.size() + t.sampled; // position of the token being sampled
+            after_sample(t, static_cast<int32_t>(t.sampler->sample(lg + i * V, V, pos)));
+        }
+    }
+
+    size_t par_n_ = 0;
+    std::function<void()> wake_;
+    std::mutex par_mu_;                            // queue_, all_
+    std::deque<std::shared_ptr<ParTask>> queue_;   // waiting for a sequence
+    std::vector<ParTask*> all_;                    // every request in flight (for request_stop)
+    std::vector<std::shared_ptr<ParTask>> active_; // model thread only
+    std::vector<Slot> slots_;
+    uint64_t tick_ = 0;
+    std::vector<float> batch_logits_;
+
+public:
     bool can_see_images() const override { return !mmproj_path_.empty(); }
 
     Result<VisionImage> encode_image(const std::string& bytes) override {
@@ -286,7 +577,7 @@ public:
             ++k;
         }
         if (k != imgs.size()) return fail("the prompt has fewer image markers than images");
-        pending_images_ = std::move(spans);
+        tl_images = std::move(spans);
         return out;
     }
 
@@ -327,7 +618,6 @@ private:
     std::wstring mmproj_path_;
     uint32_t image_max_pixels_ = 768 * 768;
     std::vector<std::pair<uint64_t, VisionImage>> image_cache_;
-    std::vector<Qwen35Model::ImageSpan> pending_images_;
     std::unique_ptr<Qwen35Model> draft_; // destroyed before model_, which only holds a pointer to it
     std::wstring draft_path_;
     std::vector<Stashed> stash_;
