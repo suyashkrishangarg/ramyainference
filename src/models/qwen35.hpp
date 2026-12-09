@@ -235,6 +235,14 @@ public:
     void reset_state();
     void reset_timing() { timing_ = Qwen35Timing{}; }
 
+    // Saves the conversation state (the tokens processed so far, their KV cache and the DeltaNet states) so a
+    // later load_state() + generate() with a prompt that starts with those tokens continues without
+    // recomputing them. The file is tied to this model (shape and file size). Not available while a CUDA
+    // decoder holds the state on the GPU. Returns the number of tokens saved / restored.
+    Result<size_t> save_state(const std::wstring& path) const;
+    Result<size_t> load_state(const std::wstring& path);
+    const std::vector<int32_t>& state_tokens() const { return state_tokens_; }
+
     // Evaluates [n_tokens] starting at trunk position pos0.
     // Populates logits() (if compute_logits == true) and saves last_hidden_state (and optionally all hidden states if capture_h).
     Result<void> eval_tokens(const int32_t* tokens, size_t n_tokens, uint32_t pos0,
@@ -358,6 +366,13 @@ private:
     float* recr_s_curr_ = nullptr;
     float* recr_s_work_ = nullptr;
     float* recr_conv_ = nullptr;
+    // DeltaNet checkpoint: the recurrent state after the first ckpt_pos_ tokens of state_tokens_ (0 = none).
+    // Recorded just before the prompt's last <|im_start|>, because chat templates re-render the previous
+    // assistant turn differently (the empty <think></think> is dropped), so the next prompt only matches the
+    // cached sequence up to there. Without it a hybrid model re-reads the whole conversation every turn.
+    std::vector<float> ckpt_s_, ckpt_conv_;
+    size_t ckpt_pos_ = 0;
+    bool recr_on_cpu() const;
     std::vector<float> mtp_k_cache_; // optional or stored in k_cache_[16] directly!
     uint32_t mtp_kv_pos_ = 0;
 

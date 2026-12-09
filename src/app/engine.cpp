@@ -68,6 +68,13 @@ public:
     uint32_t context() const override { return model_.run_config().max_context; }
     std::string description() const override { return desc_; }
     void request_stop() override { model_.request_stop(); }
+    Result<size_t> save_state(const std::wstring& path) const override { return model_.save_state(path); }
+    Result<std::vector<int32_t>> load_state(const std::wstring& path) override {
+        auto r = model_.load_state(path);
+        if (!r) return r.error();
+        return model_.state_tokens();
+    }
+    void clear_state() override { model_.reset_state(); }
     Result<EngineResult> generate(const std::vector<int32_t>& ids, size_t max_new, const SamplerParams& sp,
                                   const std::function<void(int32_t)>& on_token) override {
         EngineResult er;

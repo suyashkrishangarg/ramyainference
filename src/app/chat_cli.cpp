@@ -11,6 +11,7 @@
 #include "app/model_store.hpp"
 #include "platform/os.hpp"
 
+#include <filesystem>
 #include <atomic>
 #include <chrono>
 #include <csignal>
@@ -128,6 +129,7 @@ void print_help(const Term& t) {
                 "  /think off|low|medium|high   let the model think before answering (slower, often smarter)\n"
                 "  /system <text>               set instructions for the assistant and start over\n"
                 "  /reset                       forget the conversation\n"
+                "  /save <name>  /load <name>   keep the conversation in the 'sessions' folder / continue it later\n"
                 "  /stats                       show or hide speed after each answer\n"
                 "  /exit                        quit (Ctrl+C at this prompt also quits)\n"
                 "  End a line with \\ to keep typing on the next line. Ctrl+C while it answers stops the answer.\n",
@@ -155,8 +157,9 @@ int run_chat(const ChatOptions& co) {
         if (model_path.empty()) {
             if (!co.offer_download || !find_local_models().empty()) return 1;
             const double ram = total_ram_gb();
-            const char* pick = (ram >= 7.5) ? "qwen3.5-4b" : "qwen3-0.6b";
+            const char* pick = (ram >= 7.5) ? "qwen3.5-4b" : "qwen3.5-0.8b";
             const CatalogModel* cm = find_catalog_model(pick);
+            if (!cm) return 1;
             std::printf("Welcome! There is no AI model on this computer yet.\n"
                         "A model is the AI's \"brain\": one big file, downloaded once, then everything works offline.\n\n"
                         "Download %s now (%.1f GB; %s)?\nType y and press Enter: ", pick, cm->size_gb, cm->about);
@@ -236,6 +239,33 @@ int run_chat(const ChatOptions& co) {
                 if (!parse_reasoning(arg, r)) { std::printf("Use /think off, /think low, /think medium or /think high\n"); continue; }
                 reasoning = r;
                 std::printf("(thinking %s)\n", reasoning_name(reasoning));
+                continue;
+            }
+            if (t.starts_with("/save") || t.starts_with("/load")) {
+                const bool save = t.starts_with("/save");
+                std::string name = trim(t.substr(5));
+                if (name.empty() || name.find_first_of("/\\:") != std::string::npos || name.find("..") != std::string::npos) {
+                    std::printf("Use %s <name>, for example %s trip-plan\n", save ? "/save" : "/load", save ? "/save" : "/load");
+                    continue;
+                }
+                if (name.find('.') == std::string::npos) name += ".ristate";
+                std::error_code ec;
+                std::filesystem::create_directories("sessions", ec);
+                const std::wstring file = (std::filesystem::path("sessions") / widen(name)).wstring();
+                if (save) {
+                    auto r = engine->save_state(file);
+                    if (!r) std::printf("Could not save: %s\n", r.error().message.c_str());
+                    else std::printf("(saved %zu tokens to sessions\\%s)\n", *r, name.c_str());
+                } else {
+                    auto r = engine->load_state(file);
+                    if (!r) { std::printf("Could not load: %s\n", r.error().message.c_str()); continue; }
+                    // The saved state ends with the model's last reply; close that turn the way the template does.
+                    history = *r;
+                    const std::vector<int32_t> end = tok.encode(assistant_turn_end(style), true);
+                    history.insert(history.end(), end.begin(), end.end());
+                    first_turn = false;
+                    std::printf("(continuing the saved conversation: %zu tokens, nothing recomputed)\n", r->size());
+                }
                 continue;
             }
             if (t.starts_with("/system")) {

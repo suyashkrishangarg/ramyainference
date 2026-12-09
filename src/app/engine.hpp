@@ -71,6 +71,15 @@ public:
                                           const std::function<void(int32_t)>& on_token) = 0;
     // Ends the current generate() after the token being reported. Safe to call from on_token.
     virtual void request_stop() = 0;
+    // Saves / restores the conversation state (processed tokens + KV cache) to a file. After a restore, a
+    // generate() whose ids start with the returned tokens continues without recomputing them.
+    virtual Result<size_t> save_state(const std::wstring& /*path*/) const {
+        return fail("saving the conversation is not supported for this model yet");
+    }
+    virtual Result<std::vector<int32_t>> load_state(const std::wstring& /*path*/) {
+        return fail("restoring a conversation is not supported for this model yet");
+    }
+    virtual void clear_state() {}
 
     ChatStyle style() const { return style_; }
     const std::string& arch() const { return arch_; }

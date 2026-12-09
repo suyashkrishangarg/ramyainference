@@ -36,9 +36,7 @@
 #include <shellapi.h>
 #else
 #include <arpa/inet.h>
-#include <cctype>
 #include <cerrno>
-#include <cmath>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -50,6 +48,9 @@ inline int WSAGetLastError() { return errno; }
 #endif
 
 #include <atomic>
+#include <cctype>
+#include <cmath>
+#include <filesystem>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -59,6 +60,7 @@ inline int WSAGetLastError() { return errno; }
 #include <cstring>
 #include <ctime>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -236,6 +238,13 @@ private:
 
 struct ServerState {
     ChatEngine* engine = nullptr;
+    std::unique_ptr<ChatEngine> owned; // the loaded model
+    EngineOptions engine_opts;         // how it was loaded (a switch loads the next model the same way)
+    bool allow_switch = true;
+    std::string slot_save_path;
+    // Readers on connection threads (/props, /v1/models, ...) hold it shared; a model switch holds it
+    // exclusively, so nobody uses a model while it is being replaced.
+    std::shared_mutex model_mu;
     ModelThread model_thread;
     std::string model_id;
     std::atomic<uint64_t> req_counter{0};
@@ -337,6 +346,76 @@ void send_ollama_error(SOCKET s, int code, const char* status, const std::string
     send_response(s, code, status, "{\"error\":\"" + json_escape(msg) + "\"}");
 }
 
+// UTF-8 <-> wide paths (model files may have non-ASCII names).
+std::wstring widen_utf8(const std::string& s) {
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    std::wstring w(static_cast<size_t>(n > 0 ? n : 0), L'\0');
+    if (n > 0) MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
+    return w;
+}
+std::string narrow_utf8(const std::wstring& w) {
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    std::string s(static_cast<size_t>(n > 0 ? n : 0), '\0');
+    if (n > 0) WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
+    return s;
+}
+
+// Model file name without folder and extension ("models/Qwen3.5-2B-Q8_0.packed" -> "Qwen3.5-2B-Q8_0").
+std::string model_stem(const std::string& path) {
+    const size_t slash = path.find_last_of("/\\");
+    std::string n = slash == std::string::npos ? path : path.substr(slash + 1);
+    for (const char* ext : {".packed", ".gguf"})
+        if (n.size() > std::strlen(ext) && n.ends_with(ext)) n.resize(n.size() - std::strlen(ext));
+    return n;
+}
+
+// Lower case, without an Ollama ":latest" tag or a file extension, for comparing model names.
+std::string model_key(const std::string& name) {
+    std::string n = model_stem(name);
+    if (n.ends_with(":latest")) n.resize(n.size() - 7);
+    for (char& c : n) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return n;
+}
+
+// Switches to the model a request names, if it is another model in the models folder (by file name, or by
+// its `ramyainfer pull` name). Unknown names keep the loaded model: many apps send a fixed name.
+// Runs on the model thread, so no generation is in progress.
+Result<void> ensure_model(ServerState& st, const std::string& requested) {
+    if (!st.allow_switch || requested.empty()) return {};
+    const std::string want = model_key(requested);
+    if (want == model_key(st.model_id)) return {};
+    std::string cat_key;
+    if (const CatalogModel* c = find_catalog_model(want)) cat_key = model_key(c->file);
+    std::string target;
+    for (const LocalModel& m : find_local_models()) {
+        const std::string k = model_key(m.name);
+        if (k == want || (!cat_key.empty() && k == cat_key)) { target = m.path; break; }
+    }
+    if (target.empty() || model_key(target) == model_key(narrow_utf8(st.engine_opts.model_path))) return {};
+    std::fprintf(stderr, "[serve] switching model: %s -> %s\n", st.model_id.c_str(), model_stem(target).c_str());
+    std::unique_lock<std::shared_mutex> lk(st.model_mu);
+    st.engine = nullptr;
+    st.owned.reset(); // free the old model's memory before loading the next
+    EngineOptions eo = st.engine_opts;
+    eo.model_path = widen_utf8(target);
+    auto er = load_chat_engine(eo);
+    if (!er) {
+        std::fprintf(stderr, "[serve] cannot load %s: %s; reloading %s\n", target.c_str(), er.error().message.c_str(),
+                     st.model_id.c_str());
+        if (auto back = load_chat_engine(st.engine_opts)) {
+            st.owned = std::move(*back);
+            st.engine = st.owned.get();
+        }
+        return fail("cannot load model '" + requested + "': " + er.error().message);
+    }
+    st.owned = std::move(*er);
+    st.engine = st.owned.get();
+    st.engine_opts = eo;
+    st.model_id = model_stem(target);
+    std::fprintf(stderr, "[serve] %s\n", st.engine->description().c_str());
+    return {};
+}
+
 // template_only: llama-server's /apply-template, which returns the prompt a chat request renders to.
 void handle_generate(SOCKET s, ServerState& st, const JsonValue& body, bool chat, Api api = Api::OpenAI,
                      bool template_only = false) {
@@ -345,6 +424,12 @@ void handle_generate(SOCKET s, ServerState& st, const JsonValue& body, bool chat
         if (ollama) send_ollama_error(so, code, status, msg);
         else winfer::send_error(so, code, status, msg);
     };
+    if (auto sw = ensure_model(st, get_str(body, "model")); !sw) {
+        send_error(s, 404, "Not Found", sw.error().message);
+        return;
+    }
+    if (!st.engine) { send_error(s, 503, "Service Unavailable", "no model is loaded"); return; }
+    std::shared_lock<std::shared_mutex> model_lock(st.model_mu);
     std::lock_guard<std::mutex> lock(st.engine_mu);
     struct BusyFlag {
         std::atomic<bool>& b;
@@ -892,16 +977,80 @@ std::string props_json(const ServerState& st) {
     return j;
 }
 
+// llama-server's slot persistence: POST /slots/0?action=save|restore|erase {"filename": "name.bin"}. Files live in
+// --slot-save-path; names with a path are refused. Runs on the model thread.
+void handle_slot_action(SOCKET s, ServerState& st, const std::string& action, const JsonValue& body) {
+    std::shared_lock<std::shared_mutex> model_lock(st.model_mu);
+    std::lock_guard<std::mutex> lock(st.engine_mu);
+    if (!st.engine) { send_error(s, 503, "Service Unavailable", "no model is loaded"); return; }
+    using clock = std::chrono::steady_clock;
+    const auto t0 = clock::now();
+    auto ms = [&] { return std::chrono::duration<double, std::milli>(clock::now() - t0).count(); };
+    if (action == "erase") {
+        st.engine->clear_state();
+        send_response(s, 200, "OK", "{\"id_slot\":0,\"n_erased\":1}");
+        return;
+    }
+    const std::string name = get_str(body, "filename");
+    if (name.empty() || name.size() > 200 || name.find_first_of("/\\:") != std::string::npos || name.find("..") != std::string::npos) {
+        send_error(s, 400, "Bad Request", "'filename' must be a plain file name (no folders)");
+        return;
+    }
+    const std::filesystem::path dir = widen_utf8(st.slot_save_path);
+    const std::filesystem::path file = dir / widen_utf8(name);
+    char b[256];
+    if (action == "save") {
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        auto r = st.engine->save_state(file.wstring());
+        if (!r) { send_error(s, 400, "Bad Request", r.error().message); return; }
+        const auto bytes = std::filesystem::file_size(file, ec);
+        std::snprintf(b, sizeof(b), "\",\"n_saved\":%zu,\"n_written\":%llu,\"timings\":{\"save_ms\":%.3f}}", *r,
+                      static_cast<unsigned long long>(ec ? 0 : bytes), ms());
+    } else if (action == "restore") {
+        auto r = st.engine->load_state(file.wstring());
+        if (!r) { send_error(s, 400, "Bad Request", r.error().message); return; }
+        std::error_code ec;
+        const auto bytes = std::filesystem::file_size(file, ec);
+        std::snprintf(b, sizeof(b), "\",\"n_restored\":%zu,\"n_read\":%llu,\"timings\":{\"restore_ms\":%.3f}}", r->size(),
+                      static_cast<unsigned long long>(ec ? 0 : bytes), ms());
+    } else {
+        send_error(s, 400, "Bad Request", "unknown action (supported: save, restore, erase)");
+        return;
+    }
+    send_response(s, 200, "OK", "{\"id_slot\":0,\"filename\":\"" + json_escape(name) + b);
+}
+
+// The loaded model first, then (when switching is on) the other models in the models folder.
+struct ListedModel { std::string id; uint64_t bytes = 0; bool loaded = false; };
+std::vector<ListedModel> listed_models(const ServerState& st) {
+    std::vector<ListedModel> v;
+    v.push_back({st.model_id, st.engine->file_bytes(), true});
+    if (!st.allow_switch) return v;
+    const std::string loaded = model_key(narrow_utf8(st.engine_opts.model_path));
+    for (const LocalModel& m : find_local_models()) {
+        if (model_key(m.name) == loaded) continue;
+        std::error_code ec;
+        const auto n = std::filesystem::file_size(widen_utf8(m.path), ec);
+        v.push_back({model_stem(m.name), ec ? 0 : static_cast<uint64_t>(n), false});
+    }
+    return v;
+}
+
 std::string models_json(const ServerState& st) {
-    const ChatEngine& e = *st.engine;
-    const std::string id = json_escape(st.model_id);
-    return "{\"object\":\"list\",\"data\":[{\"id\":\"" + id + "\",\"aliases\":[\"" + id +
-           "\"],\"tags\":[],\"object\":\"model\",\"architecture\":{\"input_modalities\":[\"text\"],"
-           "\"output_modalities\":[\"text\"]},\"created\":" + std::to_string(unix_now()) +
-           ",\"owned_by\":\"ramyainfer\",\"meta\":{\"n_ctx\":" + std::to_string(e.context()) +
-           ",\"size\":" + std::to_string(e.file_bytes()) + "}}],"
-           "\"models\":[{\"name\":\"" + id + "\",\"model\":\"" + id + "\",\"type\":\"model\","
-           "\"capabilities\":[\"completion\"],\"details\":{\"format\":\"gguf\"}}]}";
+    std::string data, models;
+    for (const ListedModel& m : listed_models(st)) {
+        const std::string id = json_escape(m.id);
+        const std::string ctx = m.loaded ? ",\"n_ctx\":" + std::to_string(st.engine->context()) : std::string();
+        if (!data.empty()) { data += ","; models += ","; }
+        data += "{\"id\":\"" + id + "\",\"aliases\":[\"" + id + "\"],\"tags\":[],\"object\":\"model\","
+                "\"architecture\":{\"input_modalities\":[\"text\"],\"output_modalities\":[\"text\"]},\"created\":" +
+                std::to_string(unix_now()) + ",\"owned_by\":\"ramyainfer\",\"status\":{\"value\":\"" +
+                (m.loaded ? "loaded" : "unloaded") + "\"},\"meta\":{\"size\":" + std::to_string(m.bytes) + ctx + "}}";
+        models += "{\"name\":\"" + id + "\",\"model\":\"" + id + "\",\"type\":\"model\","
+                  "\"capabilities\":[\"completion\"],\"details\":{\"format\":\"gguf\"}}";
+    }
+    return "{\"object\":\"list\",\"data\":[" + data + "],\"models\":[" + models + "]}";
 }
 
 template <class F>
@@ -952,6 +1101,7 @@ JsonValue ollama_to_openai(const JsonValue& in, bool is_chat, bool& as_chat) {
     out["stream"] = JsonValue{get_bool(in, "stream", true)}; // Ollama streams unless told not to
     if (const JsonValue* f = in.get("format")) out["format"] = *f;
     if (const JsonValue* t = in.get("tools")) out["tools"] = *t;
+    if (const JsonValue* m = in.get("model")) out["model"] = *m;
     if (const JsonValue* v = in.get("logprobs")) out["logprobs"] = *v;
     if (const JsonValue* v = in.get("top_logprobs")) out["top_logprobs"] = *v;
     if (const JsonValue* t = in.get("think")) {
@@ -996,28 +1146,35 @@ void name_details(const std::string& id, std::string& params, std::string& quant
     for (const char* tag : {"-mtp"}) if (quant.size() > 4 && quant.substr(quant.size() - 4) == tag) quant.resize(quant.size() - 4);
 }
 
-std::string ollama_details(const ServerState& st) {
+std::string ollama_details(const std::string& name) {
     std::string params, quant;
-    name_details(st.model_id, params, quant);
-    const char* family = st.engine->style() == ChatStyle::Inkling ? "inkling2" : "qwen";
+    name_details(name, params, quant);
+    std::string low = model_key(name);
+    const char* family = low.find("inkling") != std::string::npos ? "inkling2" : "qwen";
     return "{\"parent_model\":\"\",\"format\":\"gguf\",\"family\":\"" + std::string(family) + "\",\"families\":[\"" +
            family + "\"],\"parameter_size\":\"" + json_escape(params) + "\",\"quantization_level\":\"" +
            json_escape(quant) + "\"}";
 }
 
-std::string ollama_model_json(const ServerState& st, bool running) {
-    const std::string id = json_escape(st.model_id);
-    std::string j = "{\"name\":\"" + id + "\",\"model\":\"" + id + "\",\"size\":" +
-                    std::to_string(st.engine->file_bytes()) + ",\"digest\":\"\",\"details\":" + ollama_details(st);
-    if (running) j += ",\"expires_at\":\"2099-01-01T00:00:00Z\",\"size_vram\":0,\"context_length\":" +
-                      std::to_string(st.engine->context());
-    else j += ",\"modified_at\":\"" + iso_now() + "\"";
-    return j + "}";
+// /api/tags: every listed model; /api/ps: the loaded one.
+std::string ollama_models_json(const ServerState& st, bool running) {
+    std::string out;
+    for (const ListedModel& m : listed_models(st)) {
+        if (running && !m.loaded) continue;
+        const std::string id = json_escape(m.id);
+        std::string j = "{\"name\":\"" + id + "\",\"model\":\"" + id + "\",\"size\":" + std::to_string(m.bytes) +
+                        ",\"digest\":\"\",\"details\":" + ollama_details(m.id);
+        if (running) j += ",\"expires_at\":\"2099-01-01T00:00:00Z\",\"size_vram\":0,\"context_length\":" +
+                          std::to_string(st.engine->context());
+        else j += ",\"modified_at\":\"" + iso_now() + "\"";
+        out += (out.empty() ? "" : ",") + j + "}";
+    }
+    return out;
 }
 
 std::string ollama_show_json(const ServerState& st) {
     return "{\"modelfile\":\"\",\"parameters\":\"\",\"template\":\"" + json_escape(st.engine->chat_template()) +
-           "\",\"details\":" + ollama_details(st) + ",\"model_info\":{\"general.context_length\":" +
+           "\",\"details\":" + ollama_details(st.model_id) + ",\"model_info\":{\"general.context_length\":" +
            std::to_string(st.engine->context()) + "},\"capabilities\":[\"completion\"" +
            ",\"thinking\"" + "]}";
 }
@@ -1039,16 +1196,27 @@ void handle_client(SOCKET s, ServerState& st) {
     } else if (req.method == "GET" && (path == "/health" || path == "/v1/health")) {
         send_response(s, 200, "OK", "{\"status\":\"ok\"}");
     } else if (req.method == "GET" && (path == "/v1/models" || path == "/models")) {
-        send_response(s, 200, "OK", models_json(st));
+        std::shared_lock<std::shared_mutex> lk(st.model_mu);
+        if (st.engine) send_response(s, 200, "OK", models_json(st));
+        else send_error(s, 503, "Service Unavailable", "no model is loaded");
     } else if (req.method == "GET" && path == "/props") {
-        send_response(s, 200, "OK", props_json(st));
+        std::shared_lock<std::shared_mutex> lk(st.model_mu);
+        if (st.engine) send_response(s, 200, "OK", props_json(st));
+        else send_error(s, 503, "Service Unavailable", "no model is loaded");
     } else if (req.method == "GET" && path == "/slots") {
-        send_response(s, 200, "OK", "[{\"id\":0,\"n_ctx\":" + std::to_string(st.engine->context()) +
+        std::shared_lock<std::shared_mutex> lk(st.model_mu);
+        send_response(s, 200, "OK", "[{\"id\":0,\"n_ctx\":" + std::to_string(st.engine ? st.engine->context() : 0) +
                                     ",\"speculative\":false,\"is_processing\":" + (st.busy ? "true" : "false") + "}]");
     } else if (req.method == "POST" && (path == "/v1/completions" || path == "/completions" || path == "/completion")) {
         st.model_thread.run([&] { with_json(s, req, [&](const JsonValue& b) { handle_generate(s, st, b, false); }); });
     } else if (req.method == "POST" && (path == "/v1/chat/completions" || path == "/chat/completions")) {
         st.model_thread.run([&] { with_json(s, req, [&](const JsonValue& b) { handle_generate(s, st, b, true); }); });
+    } else if (req.method == "POST" && (path == "/slots/0" || path == "/slots/0/")) {
+        const size_t a = req.path.find("action=");
+        const std::string action = a == std::string::npos ? "" : req.path.substr(a + 7, req.path.find('&', a) - a - 7);
+        auto jr = parse_json(req.body.empty() ? "{}" : req.body);
+        if (!jr) send_error(s, 400, "Bad Request", "invalid JSON body");
+        else st.model_thread.run([&] { handle_slot_action(s, st, action, *jr); });
     } else if (req.method == "POST" && path == "/apply-template") {
         st.model_thread.run([&] {
             with_json(s, req, [&](const JsonValue& b) { handle_generate(s, st, b, true, Api::OpenAI, true); });
@@ -1063,14 +1231,16 @@ void handle_client(SOCKET s, ServerState& st) {
             const JsonValue body = ollama_to_openai(*jr, is_chat, as_chat);
             st.model_thread.run([&] { handle_generate(s, st, body, as_chat, is_chat ? Api::OllamaChat : Api::OllamaGenerate); });
         }
-    } else if (req.method == "GET" && path == "/api/tags") {
-        send_response(s, 200, "OK", "{\"models\":[" + ollama_model_json(st, false) + "]}");
-    } else if (req.method == "GET" && path == "/api/ps") {
-        send_response(s, 200, "OK", "{\"models\":[" + ollama_model_json(st, true) + "]}");
+    } else if (req.method == "GET" && (path == "/api/tags" || path == "/api/ps")) {
+        std::shared_lock<std::shared_mutex> lk(st.model_mu);
+        if (st.engine) send_response(s, 200, "OK", "{\"models\":[" + ollama_models_json(st, path == "/api/ps") + "]}");
+        else send_ollama_error(s, 503, "Service Unavailable", "no model is loaded");
     } else if (req.method == "GET" && path == "/api/version") {
         send_response(s, 200, "OK", "{\"version\":\"0.13.0\"}");
     } else if (req.method == "POST" && path == "/api/show") {
-        send_response(s, 200, "OK", ollama_show_json(st));
+        std::shared_lock<std::shared_mutex> lk(st.model_mu);
+        if (st.engine) send_response(s, 200, "OK", ollama_show_json(st));
+        else send_ollama_error(s, 503, "Service Unavailable", "no model is loaded");
     } else if (path.rfind("/api/", 0) == 0) {
         send_ollama_error(s, 501, "Not Implemented", "this Ollama endpoint is not supported by ramyainfer");
     } else if (req.method == "POST" && path == "/tokenize") {
@@ -1088,7 +1258,8 @@ void handle_client(SOCKET s, ServerState& st) {
             send_response(s, 200, "OK", "{\"success\":true}");
         }
     } else if (req.method == "DELETE" && path == "/v1/stream") {
-        if (st.busy) st.engine->request_stop();
+        std::shared_lock<std::shared_mutex> lk(st.model_mu);
+        if (st.busy && st.engine) st.engine->request_stop();
         send_response(s, 200, "OK", "{\"success\":true}");
     } else if (req.method == "POST" && path == "/v1/streams/lookup") {
         send_response(s, 200, "OK", "[]"); // no resumable streams
@@ -1131,10 +1302,14 @@ int run_server(const ServeOptions& opt) {
         std::fprintf(stderr, "Load failed: %s\n", er.error().message.c_str());
         return 1;
     }
-    std::unique_ptr<ChatEngine> engine = std::move(*er);
     ServerState st;
-    st.engine = engine.get();
+    st.owned = std::move(*er);
+    st.engine = st.owned.get();
+    st.engine_opts = eo;
+    st.allow_switch = opt.allow_switch;
+    st.slot_save_path = opt.slot_save_path;
     st.model_id = opt.model_id;
+    ChatEngine* engine = st.engine;
 
 #ifdef _WIN32
     WSADATA wsa{};
@@ -1197,10 +1372,14 @@ int cmd_serve(int argc, char** argv, bool web) {
         else if (a == "--alias") o.model_id = next();
         else if (a == "--open") o.open_browser = true;
         else if (a == "--no-open") o.open_browser = false;
+        else if (a == "--no-switch") o.allow_switch = false;
+        else if (a == "--slot-save-path") o.slot_save_path = next();
         else if (a == "-h" || a == "--help") {
             std::printf("ramyainfer %s [-m model] [--host 127.0.0.1] [--port 8080] [--ctx 4096] [-t threads]\n"
-                        "               [--gpu auto|cuda|vk|off] [--speculate] [--alias name] [--%s]\n"
+                        "               [--gpu auto|cuda|vk|off] [--speculate] [--alias name] [--%s] [--no-switch]\n"
                         "Without -m it uses the model in the 'models' folder (or asks which one).\n"
+                        "A request naming another model in the 'models' folder (\"model\": \"Qwen3.5-2B-Q8_0\" or\n"
+                        "\"qwen3.5-2b\") loads it in place of the current one; --no-switch keeps the first model.\n"
                         "Use --host 0.0.0.0 to allow other devices on your network (no password protection!).\n",
                         web ? "web" : "serve", web ? "no-open" : "open");
             return 0;

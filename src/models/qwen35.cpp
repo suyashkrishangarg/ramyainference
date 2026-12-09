@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <unordered_set>
 
@@ -1699,6 +1700,132 @@ void Qwen35Model::reset_state() {
     if (recr_s_curr_) std::memset(recr_s_curr_, 0, static_cast<size_t>(n_recr_layers_) * recr_s_layer_elems_ * sizeof(float));
     if (recr_conv_)   std::memset(recr_conv_, 0, static_cast<size_t>(n_recr_layers_) * recr_conv_layer_elems_ * sizeof(float));
     mtp_kv_pos_ = 0;
+    ckpt_pos_ = 0;
+}
+
+bool Qwen35Model::recr_on_cpu() const {
+    return n_recr_layers_ > 0 && recr_s_curr_ && recr_conv_ && !(cuda_dec_ && cuda_dec_->ready()) &&
+           !(cuda_q35_dec_ && cuda_q35_dec_->ready());
+}
+
+namespace {
+
+constexpr char kStateMagic[8] = {'R', 'I', 'S', 'T', 'A', 'T', 'E', '1'};
+
+// What a state file must match: the shape of every cached tensor and the model file's size.
+struct StateHeader {
+    char     magic[8];
+    uint64_t model_bytes;
+    uint32_t vocab, n_embd, n_head_kv, head_dim, n_kv_layers, n_recr_layers;
+    uint64_t recr_s_elems, recr_conv_elems;
+    uint64_t n_tokens;
+    uint64_t ckpt_pos; // DeltaNet checkpoint position, 0 = none
+};
+
+} // namespace
+
+Result<size_t> Qwen35Model::save_state(const std::wstring& path) const {
+    if (!loaded_) return fail("model not loaded");
+    if ((cuda_dec_ && cuda_dec_->ready()) || (cuda_q35_dec_ && cuda_q35_dec_->ready()))
+        return fail("saving the conversation is not available while the GPU holds it (use --gpu off or vk)");
+    if (!state_tokens_valid_ || state_tokens_.empty()) return fail("there is no conversation to save yet");
+    StateHeader h{};
+    std::memcpy(h.magic, kStateMagic, sizeof(kStateMagic));
+    std::error_code ec;
+    h.model_bytes = static_cast<uint64_t>(std::filesystem::file_size(packed_path_, ec));
+    h.vocab = cfg_.vocab_size;
+    h.n_embd = cfg_.n_embd;
+    h.n_head_kv = cfg_.n_head_kv;
+    h.head_dim = cfg_.head_dim;
+    h.n_kv_layers = n_kv_layers_;
+    h.n_recr_layers = n_recr_layers_;
+    h.recr_s_elems = recr_s_layer_elems_;
+    h.recr_conv_elems = recr_conv_layer_elems_;
+    h.n_tokens = state_tokens_.size();
+    h.ckpt_pos = (ckpt_pos_ > 0 && ckpt_pos_ <= state_tokens_.size()) ? ckpt_pos_ : 0;
+    const std::filesystem::path tmp = std::filesystem::path(path).concat(L".tmp");
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        if (!f) return fail("cannot write " + tmp.string());
+        f.write(reinterpret_cast<const char*>(&h), sizeof(h));
+        f.write(reinterpret_cast<const char*>(state_tokens_.data()), static_cast<std::streamsize>(state_tokens_.size() * sizeof(int32_t)));
+        // KV: [layer][kv_head][pos][head_dim]; only the positions in use.
+        const size_t max_ctx = run_cfg_.max_context;
+        const size_t D = cfg_.head_dim, n = state_tokens_.size();
+        for (const uint16_t* cache : {k_cache_, v_cache_}) {
+            if (!cache) continue;
+            for (size_t l = 0; l < n_kv_layers_; ++l)
+                for (size_t kh = 0; kh < cfg_.n_head_kv; ++kh)
+                    f.write(reinterpret_cast<const char*>(cache + l * kv_layer_elems_ + kh * max_ctx * D),
+                            static_cast<std::streamsize>(n * D * sizeof(uint16_t)));
+        }
+        if (recr_s_curr_)
+            f.write(reinterpret_cast<const char*>(recr_s_curr_), static_cast<std::streamsize>(n_recr_layers_ * recr_s_layer_elems_ * sizeof(float)));
+        if (recr_conv_)
+            f.write(reinterpret_cast<const char*>(recr_conv_), static_cast<std::streamsize>(n_recr_layers_ * recr_conv_layer_elems_ * sizeof(float)));
+        if (h.ckpt_pos) {
+            f.write(reinterpret_cast<const char*>(ckpt_s_.data()), static_cast<std::streamsize>(ckpt_s_.size() * sizeof(float)));
+            f.write(reinterpret_cast<const char*>(ckpt_conv_.data()), static_cast<std::streamsize>(ckpt_conv_.size() * sizeof(float)));
+        }
+        if (!f.flush()) return fail("write failed: " + tmp.string());
+    }
+    std::filesystem::rename(tmp, path, ec); // complete files only
+    if (ec) return fail("cannot rename " + tmp.string() + ": " + ec.message());
+    return state_tokens_.size();
+}
+
+Result<size_t> Qwen35Model::load_state(const std::wstring& path) {
+    if (!loaded_) return fail("model not loaded");
+    if ((cuda_dec_ && cuda_dec_->ready()) || (cuda_q35_dec_ && cuda_q35_dec_->ready()))
+        return fail("restoring a conversation is not available while the GPU holds it (use --gpu off or vk)");
+    std::ifstream f(std::filesystem::path(path), std::ios::binary);
+    if (!f) return fail("cannot open " + std::filesystem::path(path).string());
+    StateHeader h{};
+    f.read(reinterpret_cast<char*>(&h), sizeof(h));
+    if (!f || std::memcmp(h.magic, kStateMagic, sizeof(kStateMagic)) != 0) return fail("not a ramyainfer state file");
+    std::error_code ec;
+    const uint64_t model_bytes = static_cast<uint64_t>(std::filesystem::file_size(packed_path_, ec));
+    if (h.model_bytes != model_bytes || h.vocab != cfg_.vocab_size || h.n_embd != cfg_.n_embd ||
+        h.n_head_kv != cfg_.n_head_kv || h.head_dim != cfg_.head_dim || h.n_kv_layers != n_kv_layers_ ||
+        h.n_recr_layers != n_recr_layers_ || h.recr_s_elems != recr_s_layer_elems_ || h.recr_conv_elems != recr_conv_layer_elems_)
+        return fail("this state was saved with a different model");
+    if (h.ckpt_pos > h.n_tokens || (h.ckpt_pos && n_recr_layers_ == 0)) return fail("corrupt state file (checkpoint)");
+    if (h.n_tokens == 0 || h.n_tokens >= run_cfg_.max_context)
+        return fail("the saved conversation (" + std::to_string(h.n_tokens) + " tokens) does not fit the context of " +
+                    std::to_string(run_cfg_.max_context) + " tokens");
+    reset_state();
+    state_tokens_valid_ = false; // until everything is read
+    std::vector<int32_t> toks(h.n_tokens);
+    f.read(reinterpret_cast<char*>(toks.data()), static_cast<std::streamsize>(toks.size() * sizeof(int32_t)));
+    for (int32_t t : toks)
+        if (t < 0 || static_cast<uint32_t>(t) >= cfg_.vocab_size) return fail("corrupt state file (token id)");
+    const size_t max_ctx = run_cfg_.max_context;
+    const size_t D = cfg_.head_dim, n = toks.size();
+    for (uint16_t* cache : {k_cache_, v_cache_}) {
+        if (!cache) continue;
+        for (size_t l = 0; l < n_kv_layers_; ++l)
+            for (size_t kh = 0; kh < cfg_.n_head_kv; ++kh)
+                f.read(reinterpret_cast<char*>(cache + l * kv_layer_elems_ + kh * max_ctx * D),
+                       static_cast<std::streamsize>(n * D * sizeof(uint16_t)));
+    }
+    if (recr_s_curr_)
+        f.read(reinterpret_cast<char*>(recr_s_curr_), static_cast<std::streamsize>(n_recr_layers_ * recr_s_layer_elems_ * sizeof(float)));
+    if (recr_conv_)
+        f.read(reinterpret_cast<char*>(recr_conv_), static_cast<std::streamsize>(n_recr_layers_ * recr_conv_layer_elems_ * sizeof(float)));
+    if (h.ckpt_pos) {
+        ckpt_s_.resize(static_cast<size_t>(n_recr_layers_) * recr_s_layer_elems_);
+        ckpt_conv_.resize(static_cast<size_t>(n_recr_layers_) * recr_conv_layer_elems_);
+        f.read(reinterpret_cast<char*>(ckpt_s_.data()), static_cast<std::streamsize>(ckpt_s_.size() * sizeof(float)));
+        f.read(reinterpret_cast<char*>(ckpt_conv_.data()), static_cast<std::streamsize>(ckpt_conv_.size() * sizeof(float)));
+    }
+    if (!f) {
+        reset_state();
+        return fail("the state file is truncated");
+    }
+    state_tokens_ = std::move(toks);
+    state_tokens_valid_ = true;
+    ckpt_pos_ = static_cast<size_t>(h.ckpt_pos);
+    return state_tokens_.size();
 }
 
 Result<void> Qwen35Model::lookup_embeddings(const int32_t* tokens, size_t n_tokens, float* out_embd) {
@@ -3572,9 +3699,25 @@ Result<Qwen35GenStats> Qwen35Model::generate(const std::vector<int32_t>& prompt_
         size_t common = 0;
         const size_t lim = (std::min)(state_tokens_.size(), prompt_ids.size() - 1);
         while (common < lim && state_tokens_[common] == prompt_ids[common]) ++common;
-        const bool is_hybrid = (n_recr_layers_ > 0) || (cuda_q35_dec_ && cuda_q35_dec_->gpu_recr_layers() > 0); reuse = (!is_hybrid || common == state_tokens_.size()) ? common : 0;
+        const bool is_hybrid = (n_recr_layers_ > 0) || (cuda_q35_dec_ && cuda_q35_dec_->gpu_recr_layers() > 0);
+        if (!is_hybrid || common == state_tokens_.size()) {
+            reuse = common;
+        } else if (ckpt_pos_ > 0 && ckpt_pos_ <= common && recr_on_cpu()) {
+            // The prompt diverges after the checkpoint: rewind the DeltaNet state to it. Attention KV is
+            // indexed by position, so its first ckpt_pos_ entries are still right.
+            std::memcpy(recr_s_curr_, ckpt_s_.data(), ckpt_s_.size() * sizeof(float));
+            std::memcpy(recr_conv_, ckpt_conv_.data(), ckpt_conv_.size() * sizeof(float));
+            reuse = ckpt_pos_;
+        }
     }
     if (reuse == 0) reset_state();
+    if (ckpt_pos_ > reuse) ckpt_pos_ = 0; // no longer a prefix of what the cache will hold
+    // Where to checkpoint this prompt: before its last <|im_start|> (the reply header).
+    size_t ckpt_at = 0;
+    if (recr_on_cpu() && !use_mtp_spec) {
+        for (size_t i = prompt_ids.size(); i-- > reuse + 1;)
+            if (prompt_ids[i] == tokenizer_.im_start_id()) { ckpt_at = i; break; }
+    }
     state_tokens_valid_ = true;
     state_tokens_.assign(prompt_ids.begin(), prompt_ids.end());
     st.reused_prompt_tokens = reuse;
@@ -3585,8 +3728,9 @@ Result<Qwen35GenStats> Qwen35Model::generate(const std::vector<int32_t>& prompt_
     {
         const size_t chunk = (std::max)(size_t(1), static_cast<size_t>(run_cfg_.prefill_chunk));
         std::vector<float> chunk_hs;
-        for (size_t c0 = reuse; c0 < prompt_ids.size(); c0 += chunk) {
-            const size_t n = (std::min)(chunk, prompt_ids.size() - c0);
+        for (size_t c0 = reuse, n = 0; c0 < prompt_ids.size(); c0 += n) {
+            n = (std::min)(chunk, prompt_ids.size() - c0);
+            if (ckpt_at > c0 && ckpt_at < c0 + n) n = ckpt_at - c0; // end a chunk at the checkpoint
             const bool last = (c0 + n == prompt_ids.size());
             if (auto r = eval_tokens(prompt_ids.data() + c0, n, static_cast<uint32_t>(c0), last,
                                      use_mtp_spec ? &chunk_hs : nullptr); !r) {
@@ -3594,6 +3738,11 @@ Result<Qwen35GenStats> Qwen35Model::generate(const std::vector<int32_t>& prompt_
                 return r.error();
             }
             if (use_mtp_spec) prompt_hs.insert(prompt_hs.end(), chunk_hs.begin(), chunk_hs.end());
+            if (ckpt_at > 0 && c0 + n == ckpt_at) {
+                ckpt_s_.assign(recr_s_curr_, recr_s_curr_ + static_cast<size_t>(n_recr_layers_) * recr_s_layer_elems_);
+                ckpt_conv_.assign(recr_conv_, recr_conv_ + static_cast<size_t>(n_recr_layers_) * recr_conv_layer_elems_);
+                ckpt_pos_ = ckpt_at;
+            }
         }
     }
     st.prefill_ms = qpc_now_ms(qpf) - t0;

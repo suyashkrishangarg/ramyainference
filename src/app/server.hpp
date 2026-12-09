@@ -18,6 +18,8 @@ struct ServeOptions {
     uint32_t      threads = 0;
     bool          speculate = false;
     bool          open_browser = false;
+    bool          allow_switch = true; // a request naming another model in the models folder loads it
+    std::string   slot_save_path = "sessions"; // folder for saved conversations (POST /slots/0?action=save)
     IsaTier       max_isa = IsaTier::AVX10_2;
     Qwen35MemMode mem_mode = Qwen35MemMode::Auto;
     vk::GpuMode   gpu_mode = vk::GpuMode::Auto;

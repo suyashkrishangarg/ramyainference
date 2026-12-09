@@ -46,6 +46,9 @@ The answer appears word by word. Then type your next message.
 - Grey text = the model's thinking (only if you turned thinking on, see below).
 - To **stop** a long answer: press **Ctrl** and **C** together.
 - To **start a new conversation**: type `/reset` and press Enter.
+- To **keep a conversation for later**: type `/save trip` (any name). Next time, start the same model and type
+  `/load trip`: the model remembers everything and carries on instantly, without re-reading it. Saved
+  conversations are files in a `sessions` folder next to where you started the program.
 - To **quit**: type `/exit` and press Enter, or close the window.
 
 ## Chat in your web browser instead (nicer)
@@ -207,7 +210,7 @@ several give a numbered list.
 | `-t <threads>`, `--gpu auto\|cuda\|vk\|off`, `--speculate` | auto | same as `run` |
 | `--stats` / `--no-color` | stats on, color on | speed line after each reply / plain output |
 
-In-chat commands: `/think <level>`, `/system <text>`, `/reset`, `/stats`, `/exit`. A line ending in `\` continues on
+In-chat commands: `/think <level>`, `/system <text>`, `/reset`, `/save <name>`, `/load <name>`, `/stats`, `/exit`. A line ending in `\` continues on
 the next line. **Ctrl+C** stops the current reply (the conversation continues); at the prompt it quits.
 
 The conversation is kept as the exact token history, so each new turn only processes the new tokens (the reply speed
@@ -287,13 +290,27 @@ the thinking is free text and the rule starts after it.
 ```
 
 Options: `--host` (default `127.0.0.1`), `--port` (8080), `--ctx`, `-t`, `--gpu`, `--speculate`, `--alias <name>`,
-`--open` / `--no-open` (open the browser; `web` = `serve --open`).
+`--open` / `--no-open` (open the browser; `web` = `serve --open`), `--no-switch`, `--slot-save-path <folder>`
+(where saved conversations go, default `sessions`).
+
+**Follow-up messages are fast.** The server remembers the conversation it just answered, so the next message only
+reads what is new. Qwen3.5-family models re-write the previous answer slightly when it goes back in (the template
+drops the empty thinking block), so the server keeps a snapshot from just before that answer and continues from it:
+on a 4-turn chat the 4th message re-used 131 of its 216 prompt tokens instead of 0, with identical answers.
+
+**Switching models without restarting.** `GET /v1/models` (and Ollama's `/api/tags`) lists every model in the
+`models` folder, the loaded one first. A request whose `"model"` names another of them, by file name
+(`"Qwen3.5-2B-Q8_0"`), by its `pull` name (`"qwen3.5-2b"`) or Ollama-style (`"qwen3.5-2b-q8_0:latest"`), unloads the
+current model and loads that one (a 2B model takes about 2 seconds), then answers. Names that match no file, such
+as `"gpt-4o"`, use the loaded model, so apps that send a fixed name keep working. If the new model cannot be loaded
+the previous one is loaded again and the request gets an error. `--no-switch` keeps the first model.
 
 | Endpoint | Notes |
 | :--- | :--- |
 | `GET /` | llama.cpp's chat web UI (prebuilt, `third_party/llama-ui`, served gzipped); `GET /lite`: our small page |
-| `GET /health`, `GET /v1/models`, `GET /props` | liveness; model id (`--alias` renames it); llama-server-style props: context size, `chat_template`, `chat_template_caps` (Inkling lists effort levels), plus `chat_format`, `architecture`, `description` |
+| `GET /health`, `GET /v1/models`, `GET /props` | liveness; the loaded model (`--alias` renames it) and the other models in `models` (`status.value` `loaded` / `unloaded`); llama-server-style props: context size, `chat_template`, `chat_template_caps` (Inkling lists effort levels), plus `chat_format`, `architecture`, `description` |
 | `GET /slots` | one slot; `is_processing` while a reply is generated |
+| `POST /slots/0?action=save` / `restore` / `erase` | llama-server-style: `{"filename": "name.bin"}` saves the conversation the model holds to the `--slot-save-path` folder, or loads it back so the next request carrying that conversation continues without re-reading it; `erase` forgets it. A file only loads into the model that saved it. Not available while a CUDA GPU holds the model |
 | `POST /v1/chat/completions` | `messages`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `max_tokens` / `max_completion_tokens`, `stop`, `stream`, `stream_options.include_usage`. Thinking: `reasoning_effort` (`none`, `low`, `medium`, `high`) or `chat_template_kwargs.enable_thinking` / `enable_thinking`. Default = the model template's default (Qwen3.5: off; Qwen3, Qwen3.6, Bonsai: on — Bonsai at its xhigh effort; Inkling: high). |
 | `POST /v1/completions` | raw `prompt`, same sampling fields |
 | JSON output (both endpoints above) | `response_format: {"type": "json_object"}` (any JSON object), `{"type": "json_object", "schema": {...}}` or `{"type": "json_schema", "json_schema": {"schema": {...}}}` (OpenAI), `json_schema` / `grammar` (llama-server) |
@@ -356,9 +373,9 @@ JavaScript libraries, ...) work unchanged. Start it on Ollama's port:
 | :--- | :--- |
 | `POST /api/chat` | `messages`, `stream` (default true, one JSON object per line), `think` (`true`/`false` or `"low"`/`"medium"`/`"high"`), `format` (`"json"` or a JSON schema), `options` (`temperature`, `top_p`, `top_k`, `min_p`, `seed`, `num_predict`, `stop`, `repeat_penalty`, `repeat_last_n`, `presence_penalty`, `frequency_penalty`), `logprobs` + `top_logprobs`, `tools` (calls come back in `message.tool_calls`; send results as `{"role": "tool", "tool_name": ..., "content": ...}`) |
 | `POST /api/generate` | `prompt`, `system`, `raw`, plus the fields above; the reply is in `response`, thinking in `thinking` |
-| `GET /api/tags`, `GET /api/ps`, `POST /api/show`, `GET /api/version` | the one loaded model, its size, quantization, template and context length |
+| `GET /api/tags`, `GET /api/ps`, `POST /api/show`, `GET /api/version` | the models in `models` (`tags`), the loaded one (`ps`), its template and context length (`show`) |
 
-The `model` field is ignored: the loaded model answers. `/api/pull`, `/api/embed` and the other model-management
+The `model` field picks the model, as described above for `/v1/models`. `/api/pull`, `/api/embed` and the other model-management
 endpoints return 501.
 
 ## Model files: `.gguf` and `.packed`
