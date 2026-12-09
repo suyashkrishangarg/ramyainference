@@ -1,8 +1,12 @@
 #include "app/model_store.hpp"
 
+#include "core/json_min.hpp"
 #include "platform/os.hpp"
 
 #include <algorithm>
+#include <cctype>
+#include <fstream>
+#include <iterator>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -23,13 +27,13 @@ const std::vector<CatalogModel>& model_catalog() {
     // Every entry is a file this engine has been tested with (see README "Supported models").
     static const std::vector<CatalogModel> cat = {
         {"qwen3.5-0.8b", "unsloth/Qwen3.5-0.8B-GGUF", "Qwen3.5-0.8B-Q8_0.gguf", 0.81, 2,
-         "tiny and very fast; good for a first try, simple answers"},
+         "tiny and very fast; good for a first try, simple answers; sees images", "mmproj-F16.gguf", 0.205},
         {"qwen3.5-2b", "unsloth/Qwen3.5-2B-GGUF", "Qwen3.5-2B-Q8_0.gguf", 2.01, 4,
-         "small and fast; follows instructions and JSON formats well"},
+         "small and fast; follows instructions and JSON formats well; sees images", "mmproj-F16.gguf", 0.668},
         {"qwen3.5-4b", "unsloth/Qwen3.5-4B-GGUF", "Qwen3.5-4B-Q4_K_M.gguf", 2.74, 6,
-         "good everyday assistant for 8 GB computers"},
+         "good everyday assistant for 8 GB computers; sees images", "mmproj-F16.gguf", 0.672},
         {"qwen3.5-9b", "unsloth/Qwen3.5-9B-GGUF", "Qwen3.5-9B-Q4_K_M.gguf", 5.68, 8,
-         "smarter, needs 8 GB or more"},
+         "smarter, needs 8 GB or more; sees images", "mmproj-F16.gguf", 0.918},
         {"bonsai-27b", "prism-ml/Ternary-Bonsai-2.5-27B-GGUF", "Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf", 6.23, 10,
          "27B model squeezed to 1.6 bits; strong, slow on laptops"},
         {"inkling-2-mini", "unsloth/Inkling-2-Mini-GGUF", "Inkling-2-Mini-UD-Q4_K_M.gguf", 16.61, 16,
@@ -175,34 +179,23 @@ bool have_command(const char* name) {
 
 } // namespace
 
-int cmd_pull(int argc, char** argv) {
-    if (argc < 3 || std::string(argv[2]) == "--list" || std::string(argv[2]) == "list") {
-        print_catalog();
-        return 0;
-    }
-    const CatalogModel* m = find_catalog_model(argv[2]);
-    if (!m) {
-        std::fprintf(stderr, "Unknown model '%s'.\n\n", argv[2]);
-        print_catalog();
-        return 1;
-    }
-    const double ram = total_ram_gb();
-    if (ram > 0.0 && m->ram_gb > ram + 0.5)
-        std::fprintf(stderr, "Warning: %s wants about %.0f GB of memory and this computer has %.0f GB. "
-                             "It may not run. Downloading anyway.\n", m->name, m->ram_gb, ram);
+namespace {
 
+bool safe_hf_part(const std::string& v, bool allow_slash) {
+    if (v.empty() || v.size() > 200 || v.find("..") != std::string::npos) return false;
+    for (char c : v)
+        if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_' || c == '.' || (allow_slash && c == '/')))
+            return false;
+    return true;
+}
+
+// Downloads `url` to `dest` through a .part file that a later run continues. expect_bytes 0 = unknown.
+bool download(const std::string& url, const fs::path& dest, double expect_bytes, const char* what) {
     std::error_code ec;
-    fs::create_directories("models", ec);
-    const fs::path final_path = fs::path("models") / m->file;
-    if (fs::exists(final_path, ec)) {
-        std::printf("Already downloaded: %s\nStart chatting with:  ramyainfer chat\n", path_utf8(final_path).c_str());
-        return 0;
-    }
-    const std::string part = "models/" + std::string(m->file) + ".part";
-    const std::string url = std::string("https://huggingface.co/") + m->repo + "/resolve/main/" + m->file + "?download=true";
-    std::printf("Downloading %s (%.1f GB) into the 'models' folder.\n"
-                "If it stops (internet drops, window closed), run the same command again: it continues where it left off.\n\n",
-                m->file, m->size_gb);
+    if (fs::exists(dest, ec)) { std::printf("Already downloaded: %s\n", path_utf8(dest).c_str()); return true; }
+    const std::string part = path_utf8(dest) + ".part";
+    if (expect_bytes > 0) std::printf("Downloading %s (%.2f GB) into the 'models' folder.\n", what, expect_bytes / 1e9);
+    else std::printf("Downloading %s into the 'models' folder.\n", what);
     std::string cmd;
     if (have_command("curl")) {
         cmd = "curl -L --fail --retry 5 --retry-delay 3 -C - -o \"" + part + "\" \"" + url + "\"";
@@ -211,25 +204,154 @@ int cmd_pull(int argc, char** argv) {
     } else {
         std::fprintf(stderr, "Neither curl nor wget is installed. Download this file in your browser and put it in the "
                              "'models' folder:\n  %s\n", url.c_str());
-        return 1;
+        return false;
     }
     const int rc = std::system(cmd.c_str());
     if (rc != 0) {
         std::fprintf(stderr, "\nThe download did not finish (code %d). Check the internet connection and run the same "
                              "command again to continue.\n", rc);
-        return 1;
+        return false;
     }
     const uintmax_t got = fs::file_size(part, ec);
-    const double want = m->size_gb * 1e9;
-    if (ec || static_cast<double>(got) < want * 0.99) {
+    if (ec || (expect_bytes > 0 && static_cast<double>(got) < expect_bytes * 0.99)) {
         std::fprintf(stderr, "\nThe file is smaller than expected (%.2f of %.2f GB). Run the same command again to "
-                             "continue the download.\n", static_cast<double>(got) / 1e9, m->size_gb);
+                             "continue the download.\n", static_cast<double>(got) / 1e9, expect_bytes / 1e9);
+        return false;
+    }
+    fs::rename(part, dest, ec);
+    if (ec) { std::fprintf(stderr, "Could not rename %s: %s\n", part.c_str(), ec.message().c_str()); return false; }
+    return true;
+}
+
+std::string upper(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    return s;
+}
+
+// pull owner/repo[:QUANT] - any GGUF repository on Hugging Face.
+int pull_from_hf(const std::string& spec, bool vision) {
+    std::string repo = spec, quant;
+    if (const size_t c = spec.find(':'); c != std::string::npos) { repo = spec.substr(0, c); quant = spec.substr(c + 1); }
+    if (repo.starts_with("https://huggingface.co/")) repo = repo.substr(23);
+    if (repo.starts_with("hf.co/")) repo = repo.substr(6);
+    while (!repo.empty() && repo.back() == '/') repo.pop_back();
+    if (std::count(repo.begin(), repo.end(), '/') != 1 || !safe_hf_part(repo, true) || (!quant.empty() && !safe_hf_part(quant, false))) {
+        std::fprintf(stderr, "Use: ramyainfer pull <owner>/<repo>[:QUANT], for example: ramyainfer pull unsloth/Qwen3.5-4B-GGUF:Q8_0\n");
         return 1;
     }
-    fs::rename(part, final_path, ec);
-    if (ec) {
-        std::fprintf(stderr, "Could not rename %s: %s\n", part.c_str(), ec.message().c_str());
+    std::error_code ec;
+    fs::create_directories("models", ec);
+    const fs::path info = fs::path("models") / ".pull-info.json";
+    const std::string api = "https://huggingface.co/api/models/" + repo + "?blobs=true";
+    std::printf("Looking up %s on Hugging Face ...\n", repo.c_str());
+    const std::string cmd = have_command("curl") ? "curl -s -L --fail -o \"" + path_utf8(info) + "\" \"" + api + "\""
+                                                 : "wget -q -O \"" + path_utf8(info) + "\" \"" + api + "\"";
+    const int rc = std::system(cmd.c_str());
+    std::string body;
+    { std::ifstream f(info, std::ios::binary); body.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()); }
+    fs::remove(info, ec);
+    if (rc != 0 || body.empty()) {
+        std::fprintf(stderr, "Could not find %s on Hugging Face (check the name; private and gated repositories are not "
+                             "supported).\n", repo.c_str());
         return 1;
+    }
+    auto js = parse_json(body);
+    const JsonValue* sib = js ? js->get("siblings") : nullptr;
+    if (!sib || !sib->as_array()) { std::fprintf(stderr, "Unexpected answer from Hugging Face for %s.\n", repo.c_str()); return 1; }
+    struct F { std::string name; double size; };
+    std::vector<F> models, projectors;
+    for (const JsonValue& e : *sib->as_array()) {
+        const JsonValue* n = e.get("rfilename");
+        if (!n || !n->as_string()) continue;
+        const std::string name = *n->as_string();
+        const JsonValue* sz = e.get("size");
+        const double size = sz && sz->as_double() ? *sz->as_double() : 0.0;
+        if (!name.ends_with(".gguf") || !safe_hf_part(name, true)) continue;
+        (name.find("mmproj") != std::string::npos ? projectors : models).push_back({name, size});
+    }
+    if (models.empty()) { std::fprintf(stderr, "%s has no .gguf model files.\n", repo.c_str()); return 1; }
+    auto list = [&] {
+        std::fprintf(stderr, "Files in %s:\n", repo.c_str());
+        for (const F& f : models) std::fprintf(stderr, "  %-60s %6.2f GB\n", f.name.c_str(), f.size / 1e9);
+        std::fprintf(stderr, "Pick one with  ramyainfer pull %s:<QUANT>   for example  :Q4_K_M\n", repo.c_str());
+    };
+    std::vector<F> pick;
+    const std::vector<std::string> wanted = quant.empty() ? std::vector<std::string>{"Q4_K_M", "Q8_0"} : std::vector<std::string>{quant};
+    for (const std::string& q : wanted) {
+        for (const F& f : models) if (upper(f.name).find(upper(q)) != std::string::npos) pick.push_back(f);
+        if (!pick.empty()) break;
+    }
+    if (pick.empty() && quant.empty() && models.size() == 1) pick = models;
+    if (pick.empty()) { if (!quant.empty()) std::fprintf(stderr, "No file matches '%s'.\n", quant.c_str()); list(); return 1; }
+    // Prefer the plain variant (Q4_K_M over UD-Q4_K_M): the shortest name.
+    std::sort(pick.begin(), pick.end(), [](const F& a, const F& b) { return a.name.size() < b.name.size(); });
+    const F model = pick.front();
+    if (model.name.find("-of-0") != std::string::npos) {
+        std::fprintf(stderr, "%s is split into several parts, which this program cannot load yet. Pick a smaller "
+                             "quantization.\n", model.name.c_str());
+        list();
+        return 1;
+    }
+    const std::string file = model.name.substr(model.name.find_last_of('/') + 1);
+    const double ram = total_ram_gb();
+    if (ram > 0.0 && model.size / 1e9 > ram * 0.9)
+        std::fprintf(stderr, "Warning: %s (%.1f GB) is about as large as this computer's memory (%.0f GB). It may run "
+                             "slowly or not at all.\n", file.c_str(), model.size / 1e9, ram);
+    const std::string base = "https://huggingface.co/" + repo + "/resolve/main/";
+    if (!download(base + model.name + "?download=true", fs::path("models") / file, model.size, file.c_str())) return 1;
+    if (vision && !projectors.empty()) {
+        const F* pj = nullptr;
+        for (const F& f : projectors) if (upper(f.name).find("F16") != std::string::npos && upper(f.name).find("BF16") == std::string::npos) pj = &f;
+        if (!pj) pj = &projectors.front();
+        const std::string dest = "mmproj-" + model_base_name(fs::path(file).stem().string()) + "-F16.gguf";
+        std::printf("\nThis model can also look at pictures; downloading its vision file too (skip with --no-vision).\n");
+        if (!download(base + pj->name + "?download=true", fs::path("models") / dest, pj->size, dest.c_str()))
+            std::fprintf(stderr, "(the model works without it; only image input needs it)\n");
+    }
+    std::printf("\nDone: models/%s\nStart chatting with:   ramyainfer chat -m models/%s\n", file.c_str(), file.c_str());
+    return 0;
+}
+
+} // namespace
+
+int cmd_pull(int argc, char** argv) {
+    bool vision = true;
+    std::string what;
+    for (int i = 2; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--no-vision") vision = false;
+        else if (a == "--list" || a == "list") what.clear();
+        else what = a;
+    }
+    if (what.empty()) {
+        print_catalog();
+        std::printf("Any other model on Hugging Face: ramyainfer pull <owner>/<repo>[:QUANT]\n"
+                    "  for example: ramyainfer pull unsloth/Qwen3.5-4B-GGUF:Q8_0\n");
+        return 0;
+    }
+    if (what.find('/') != std::string::npos) return pull_from_hf(what, vision);
+    const CatalogModel* m = find_catalog_model(what);
+    if (!m) {
+        std::fprintf(stderr, "Unknown model '%s'.\n\n", what.c_str());
+        print_catalog();
+        return 1;
+    }
+    const double ram = total_ram_gb();
+    if (ram > 0.0 && m->ram_gb > ram + 0.5)
+        std::fprintf(stderr, "Warning: %s wants about %.0f GB of memory and this computer has %.0f GB. "
+                             "It may not run. Downloading anyway.\n", m->name, m->ram_gb, ram);
+    std::error_code ec;
+    fs::create_directories("models", ec);
+    std::printf("If a download stops (internet drops, window closed), run the same command again: it continues where it "
+                "left off.\n\n");
+    const std::string base = std::string("https://huggingface.co/") + m->repo + "/resolve/main/";
+    const fs::path final_path = fs::path("models") / m->file;
+    if (!download(base + m->file + "?download=true", final_path, m->size_gb * 1e9, m->file)) return 1;
+    if (vision && m->mmproj) {
+        const std::string dest = "mmproj-" + model_base_name(fs::path(m->file).stem().string()) + "-F16.gguf";
+        std::printf("\nDownloading the vision file too, so the model can look at pictures (skip with --no-vision).\n");
+        if (!download(base + m->mmproj + "?download=true", fs::path("models") / dest, m->mmproj_gb * 1e9, dest.c_str()))
+            std::fprintf(stderr, "(the model works without it; only image input needs it)\n");
     }
     std::printf("\nDone: %s\nStart chatting with:   ramyainfer chat\n"
                 "or in your web browser: ramyainfer web\n", path_utf8(final_path).c_str());

@@ -5,6 +5,7 @@
 #include "core/json_min.hpp"
 #include "core/sampling.hpp"
 #include "models/qwen35.hpp"
+#include "models/vision.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -377,6 +378,144 @@ void test_logprobs() {
     std::printf("    PASS\n");
 }
 
+void test_draft_model() {
+    const wchar_t* tpath = model_file(L"Qwen3.5-0.8B-Q8_0.packed");
+    const std::wstring dpath = std::filesystem::path(tpath).replace_filename(L"Qwen3.5-0.8B-Q4_K_M.packed").wstring();
+    if (!std::filesystem::exists(tpath) || !std::filesystem::exists(dpath)) {
+        std::printf("[9] SKIP: Qwen3.5-0.8B-Q8_0.packed and Qwen3.5-0.8B-Q4_K_M.packed needed\n");
+        return;
+    }
+    std::printf("[9] draft-model speculative decoding: identical output, follow-up turns, sampling...\n");
+    Qwen35RunConfig cfg;
+    cfg.max_context = 1024;
+    cfg.gpu_mode = vk::GpuMode::Off;
+    cfg.use_mtp = false;
+    Qwen35Model m, d;
+    auto lr = m.load(tpath, cfg);
+    CHECK(lr.has_value(), lr ? "" : lr.error().message.c_str());
+    auto dr = d.load(dpath, cfg);
+    CHECK(dr.has_value(), dr ? "" : dr.error().message.c_str());
+    CHECK(!m.set_draft_model(&m).has_value(), "a model cannot draft for itself");
+    const auto turn1 = m.tokenizer().encode("<|im_start|>user\nList five fruits and one fact about each.<|im_end|>\n"
+                                            "<|im_start|>assistant\n<think>\n\n</think>\n\n", true);
+    auto gen = [&](const std::vector<int32_t>& ids, const SamplerParams& sp, bool draft, Qwen35GenStats* st = nullptr) {
+        CHECK(m.set_draft_model(draft ? &d : nullptr).has_value(), "set_draft_model");
+        std::vector<int32_t> out;
+        auto r = m.generate(ids, 64, false, sp, [&](int32_t t) { out.push_back(t); });
+        CHECK(r.has_value(), "generate");
+        if (st) *st = *r;
+        return out;
+    };
+    for (int variant = 0; variant < 2; ++variant) {
+        SamplerParams sp;
+        if (variant == 1) { sp.temperature = 0.8f; sp.seed = 11; sp.repeat_penalty = 1.1f; }
+        m.reset_state(); d.reset_state();
+        const auto ref1 = gen(turn1, sp, false);
+        // The next turn's prompt, as a chat template renders it: the reply without the empty think block.
+        const auto hist = m.tokenizer().encode("<|im_start|>user\nList five fruits and one fact about each.<|im_end|>\n"
+                                               "<|im_start|>assistant\n" + m.tokenizer().decode(ref1) +
+                                               "<|im_end|>\n<|im_start|>user\nNow two vegetables.<|im_end|>\n"
+                                               "<|im_start|>assistant\n<think>\n\n</think>\n\n", true);
+        m.reset_state(); d.reset_state();
+        const auto ref2 = gen(hist, sp, false);
+
+        m.reset_state(); d.reset_state();
+        Qwen35GenStats s1{}, s2{};
+        const auto got1 = gen(turn1, sp, true, &s1);
+        const auto got2 = gen(hist, sp, true, &s2); // follow-up: both models rewind through their snapshots
+        CHECK(got1 == ref1, "the draft model changed the first reply");
+        CHECK(got2 == ref2, "the draft model changed the follow-up reply");
+        CHECK(s1.spec_model_drafted > 0 && s1.spec_accepted > 0, "the draft model was not used");
+        CHECK(s2.reused_prompt_tokens > 0, "the follow-up did not reuse the cache");
+        std::printf("    variant %d: identical (%zu + %zu tokens), accepted %llu of %llu drafts, follow-up reused %zu\n",
+                    variant, got1.size(), got2.size(), static_cast<unsigned long long>(s1.spec_accepted + s2.spec_accepted),
+                    static_cast<unsigned long long>(s1.spec_drafted + s2.spec_drafted), s2.reused_prompt_tokens);
+    }
+    std::printf("    PASS\n");
+}
+
+// 448 x 320 picture: a filled circle of `circle` color on the left, a blue square on the right, white background.
+std::vector<uint8_t> picture(uint8_t cr, uint8_t cg, uint8_t cb) {
+    const int w = 448, h = 320;
+    std::vector<uint8_t> px(size_t(w) * h * 3, 255);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            uint8_t* p = &px[(size_t(y) * w + x) * 3];
+            if ((x - 120) * (x - 120) + (y - 160) * (y - 160) < 80 * 80) { p[0] = cr; p[1] = cg; p[2] = cb; }
+            else if (x >= 260 && x < 400 && y >= 90 && y < 230) { p[0] = 30; p[1] = 60; p[2] = 220; }
+        }
+    return px;
+}
+
+void test_vision() {
+    const wchar_t* tpath = model_file(L"Qwen3.5-0.8B-Q8_0.packed");
+    const std::wstring vpath = (std::filesystem::path(tpath).parent_path() / L"vision" / L"mmproj-Qwen3.5-0.8B-F16.gguf").wstring();
+    if (!std::filesystem::exists(tpath) || !std::filesystem::exists(vpath)) {
+        std::printf("[10] SKIP: Qwen3.5-0.8B-Q8_0.packed and vision/mmproj-Qwen3.5-0.8B-F16.gguf needed\n");
+        return;
+    }
+    std::printf("[10] image input: encoder shape and determinism, answers, no cache mix-ups between images...\n");
+    Qwen35RunConfig cfg;
+    cfg.max_context = 1024;
+    cfg.gpu_mode = vk::GpuMode::Off;
+    Qwen35Model m;
+    auto lr = m.load(tpath, cfg);
+    CHECK(lr.has_value(), lr ? "" : lr.error().message.c_str());
+    CHECK(m.supports_images(), "Qwen3.5 should accept images");
+    VisionEncoder enc;
+    auto er = enc.load(vpath);
+    CHECK(er.has_value(), er ? "" : er.error().message.c_str());
+    CHECK(enc.out_dim() == m.config().n_embd, "projector width");
+    const auto red = picture(220, 30, 30), green = picture(30, 180, 40);
+    auto e1 = enc.encode_rgb(red.data(), 448, 320, m.pool());
+    CHECK(e1.has_value(), "encode");
+    CHECK(e1->gw == 14 && e1->gh == 10, "448x320 should give a 14 x 10 grid");
+    CHECK(e1->embd.size() == size_t(140) * m.config().n_embd, "embedding size");
+    for (float v : e1->embd) CHECK(std::isfinite(v), "non-finite image embedding");
+    auto e1b = enc.encode_rgb(red.data(), 448, 320, m.pool());
+    CHECK(e1b.has_value() && e1b->embd == e1->embd, "encoding the same image twice must give the same result");
+    auto e2 = enc.encode_rgb(green.data(), 448, 320, m.pool());
+    CHECK(e2.has_value() && e2->hash != e1->hash, "different images need different hashes");
+
+    const auto pad = m.tokenizer().encode("<|image_pad|>", true);
+    CHECK(pad.size() == 1, "image pad token");
+    auto ask = [&](const VisionImage& img) {
+        std::vector<int32_t> ids = m.tokenizer().encode("<|im_start|>user\n<|vision_start|>", true);
+        Qwen35Model::ImageSpan sp;
+        sp.pos = ids.size();
+        sp.gw = img.gw; sp.gh = img.gh; sp.embd = img.embd; sp.hash = img.hash;
+        ids.insert(ids.end(), img.n_tokens(), pad[0]);
+        const auto tail = m.tokenizer().encode("<|vision_end|>What color is the circle? Answer with one word.<|im_end|>\n"
+                                               "<|im_start|>assistant\n<think>\n\n</think>\n\n", true);
+        ids.insert(ids.end(), tail.begin(), tail.end());
+        return std::make_pair(ids, sp);
+    };
+    auto answer = [&](const VisionImage& img) {
+        auto [ids, sp] = ask(img);
+        std::vector<Qwen35Model::ImageSpan> v;
+        v.push_back(std::move(sp));
+        CHECK(m.set_images(std::move(v)).has_value(), "set_images");
+        std::vector<int32_t> out;
+        auto r = m.generate(ids, 6, false, SamplerParams{}, [&](int32_t t) { out.push_back(t); });
+        CHECK(r.has_value(), "generate");
+        std::string text = m.tokenizer().decode(out);
+        for (char& c : text) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return text;
+    };
+    m.reset_state();
+    const std::string a_red = answer(*e1);
+    m.reset_state();
+    const std::string a_green_fresh = answer(*e2);
+    m.reset_state();
+    (void)answer(*e1);
+    const std::string a_green_after = answer(*e2); // same text, different picture: must not reuse the red one
+    std::printf("    red picture: '%s'  green picture: '%s' (after the red one: '%s')\n", a_red.c_str(),
+                a_green_fresh.c_str(), a_green_after.c_str());
+    CHECK(a_red.find("red") != std::string::npos, "the model should see the red circle");
+    CHECK(a_green_fresh.find("green") != std::string::npos, "the model should see the green circle");
+    CHECK(a_green_after == a_green_fresh, "a different image with the same text reused the old image's cache");
+    std::printf("    PASS\n");
+}
 } // namespace
 
 int main() {
@@ -390,6 +529,8 @@ int main() {
     test_json_schema();
     test_model_json();
     test_logprobs();
+    test_draft_model();
+    test_vision();
     std::printf("=== ALL FEATURE TESTS PASSED ===\n");
     return 0;
 }

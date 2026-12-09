@@ -12,6 +12,8 @@
 #include "platform/os.hpp"
 
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <atomic>
 #include <chrono>
 #include <csignal>
@@ -129,6 +131,7 @@ void print_help(const Term& t) {
                 "  /think off|low|medium|high   let the model think before answering (slower, often smarter)\n"
                 "  /system <text>               set instructions for the assistant and start over\n"
                 "  /reset                       forget the conversation\n"
+                "  /image <file>                show the model a picture (jpg, png, bmp, gif); then ask about it\n"
                 "  /save <name>  /load <name>   keep the conversation in the 'sessions' folder / continue it later\n"
                 "  /stats                       show or hide speed after each answer\n"
                 "  /exit                        quit (Ctrl+C at this prompt also quits)\n"
@@ -195,11 +198,14 @@ int run_chat(const ChatOptions& co) {
     Reasoning reasoning = co.reasoning;
     std::string system_text = co.system_prompt;
     bool show_stats = co.show_stats;
-    std::vector<int32_t> history;
+    std::vector<int32_t> history;           // the conversation so far; each image is one <|image_pad|> here
     bool first_turn = true;
+    std::vector<VisionImage> conv_images;    // the images in `history`, in order
+    std::vector<VisionImage> pending_images; // added with /image, sent with the next message
     auto reset = [&] {
         history = system_text.empty() ? std::vector<int32_t>{} : tok.encode(render_system(style, system_text), true);
         first_turn = true;
+        conv_images.clear();
     };
     reset();
     SamplerParams sp = co.sampling;
@@ -261,11 +267,31 @@ int run_chat(const ChatOptions& co) {
                     if (!r) { std::printf("Could not load: %s\n", r.error().message.c_str()); continue; }
                     // The saved state ends with the model's last reply; close that turn the way the template does.
                     history = *r;
+                    conv_images.clear();
                     const std::vector<int32_t> end = tok.encode(assistant_turn_end(style), true);
                     history.insert(history.end(), end.begin(), end.end());
                     first_turn = false;
                     std::printf("(continuing the saved conversation: %zu tokens, nothing recomputed)\n", r->size());
                 }
+                continue;
+            }
+            if (t.starts_with("/image")) {
+                std::string path = trim(t.substr(6));
+                if (path.size() >= 2 && path.front() == '"' && path.back() == '"') path = path.substr(1, path.size() - 2);
+                if (path.empty()) { std::printf("Use /image <file>, for example /image photo.jpg\n"); continue; }
+                if (!engine->can_see_images()) {
+                    std::printf("This model cannot see images. It needs its vision file (mmproj-<model>-F16.gguf) in the\n"
+                                "models folder; 'ramyainfer pull <model>' downloads it for the models that have one.\n");
+                    continue;
+                }
+                std::ifstream f(std::filesystem::path(widen(path)), std::ios::binary);
+                if (!f) { std::printf("Could not open %s\n", path.c_str()); continue; }
+                const std::string bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+                auto r = engine->encode_image(bytes);
+                if (!r) { std::printf("Could not read the image: %s\n", r.error().message.c_str()); continue; }
+                std::printf("%s(image added: %u pieces, looked at in %.0f ms; now type your question)%s\n", term.dim(),
+                            r->gw * r->gh, r->encode_ms, term.reset());
+                pending_images.push_back(std::move(*r));
                 continue;
             }
             if (t.starts_with("/system")) {
@@ -278,16 +304,35 @@ int run_chat(const ChatOptions& co) {
             continue;
         }
 
-        std::vector<int32_t> ids = history;
-        const std::vector<int32_t> turn = tok.encode(render_user_turn(style, t, reasoning, first_turn), true);
-        ids.insert(ids.end(), turn.begin(), turn.end());
+        std::string user_text = t;
+        if (!pending_images.empty()) {
+            std::string marks;
+            for (size_t i = 0; i < pending_images.size(); ++i) marks += kImageMarker;
+            user_text = marks + "\n" + t;
+        }
+        // The prompt with every image of the conversation expanded to its pieces.
+        auto expand = [&](const std::vector<int32_t>& raw) -> Result<std::vector<int32_t>> {
+            if (conv_images.empty() && pending_images.empty()) return raw;
+            std::vector<VisionImage> all = conv_images;
+            all.insert(all.end(), pending_images.begin(), pending_images.end());
+            return engine->place_images(raw, std::move(all));
+        };
+        std::vector<int32_t> raw = history;
+        const std::vector<int32_t> turn = tok.encode(render_user_turn(style, user_text, reasoning, first_turn), true);
+        raw.insert(raw.end(), turn.begin(), turn.end());
+        auto ex = expand(raw);
+        if (!ex) { std::printf("Could not use the image: %s\n", ex.error().message.c_str()); pending_images.clear(); continue; }
+        std::vector<int32_t> ids = std::move(*ex);
         const uint32_t ctx = engine->context();
         if (ids.size() + 64 > ctx) {
             // Too long: start over, keeping the instructions and this question.
             reset();
-            ids = history;
-            const std::vector<int32_t> t2 = tok.encode(render_user_turn(style, t, reasoning, true), true);
-            ids.insert(ids.end(), t2.begin(), t2.end());
+            raw = history;
+            const std::vector<int32_t> t2 = tok.encode(render_user_turn(style, user_text, reasoning, true), true);
+            raw.insert(raw.end(), t2.begin(), t2.end());
+            ex = expand(raw);
+            if (!ex) { std::printf("Could not use the image: %s\n", ex.error().message.c_str()); pending_images.clear(); continue; }
+            ids = std::move(*ex);
             std::printf("%s(the conversation filled the memory window of %u tokens; older messages were dropped)%s\n",
                         term.dim(), ctx, term.reset());
             if (ids.size() + 64 > ctx) {
@@ -341,8 +386,10 @@ int run_chat(const ChatOptions& co) {
                         gr->generated_tokens, gr->decode_tps,
                         gr->prompt_tokens - gr->reused_tokens, gr->prefill_tps, term.reset());
         }
-        history = std::move(ids);
+        history = std::move(raw);
         history.insert(history.end(), generated.begin(), generated.end());
+        for (VisionImage& im : pending_images) conv_images.push_back(std::move(im));
+        pending_images.clear();
         const std::vector<int32_t> end = tok.encode(assistant_turn_end(style), true);
         history.insert(history.end(), end.begin(), end.end());
         first_turn = false;
@@ -374,6 +421,9 @@ int cmd_chat(int argc, char** argv, ChatOptions co) {
             ++i;
         }
         else if (a == "--speculate") co.engine.speculate = true;
+        else if ((a == "--draft" || a == "-md") && i + 1 < argc) co.engine.draft = argv[++i];
+        else if (a == "--no-draft") co.engine.draft = "off";
+        else if ((a == "--mmproj" || a == "-mm") && i + 1 < argc) co.engine.mmproj = argv[++i];
         else if (a == "--no-color") co.color = false;
         else if (a == "--stats") co.show_stats = true;
         else if (a == "--gpu") { if (!vk::parse_gpu_mode(next(), co.engine.gpu_mode)) { std::fprintf(stderr, "--gpu takes auto|cuda|vk|off\n"); return 1; } }
@@ -381,6 +431,7 @@ int cmd_chat(int argc, char** argv, ChatOptions co) {
             std::printf("ramyainfer chat [-m model] [--think off|low|medium|high] [--system \"instructions\"]\n"
                         "                [--temp 0.7] [--top-p 0.8] [--top-k 20] [--min-p 0] [--seed N] [-n 2048]\n"
                         "                [--ctx 4096] [-t threads] [--gpu auto|cuda|vk|off] [--stats] [--no-color]\n"
+                        "                [--draft auto|off|FILE] [--mmproj auto|off|FILE]\n"
                         "Without -m it uses the model in the 'models' folder (or asks which one).\n"
                         "Repetition control:\n%s"
                         "Every reply as JSON: --json-schema JSON | --json-schema-file F | --grammar GBNF | --grammar-file F\n",

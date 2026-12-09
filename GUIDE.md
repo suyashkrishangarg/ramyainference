@@ -72,8 +72,37 @@ The answer appears word by word. Then type your next message.
 5. Keep the black window open while you chat. When you are done, close the browser tab and the black window.
 
 The page is only reachable from your own computer. Your chats are saved in your browser, not sent anywhere.
-Pictures, voice and tools are not supported yet (the page may show buttons for them).
+Pictures work (see the next section); voice does not yet.
 A simpler page is at `http://127.0.0.1:8080/lite`.
+
+## Show the model a picture
+
+Qwen3.5 models can look at pictures and answer questions about them: "what is in this photo?", "read the text on
+this sign", "which shape is on the left?". For that the model needs a second, smaller file, its **vision file**
+(its name starts with `mmproj`). `ramyainfer pull qwen3.5-4b` downloads it together with the model, so usually there
+is nothing to do. The startup line says **sees images** when it was found.
+
+**In the browser** (`ramyainfer web`): click the **paperclip / +** next to the message box, choose a picture
+(JPG, PNG, BMP or GIF), type your question and press **Enter**. You can ask more questions about the same picture
+afterwards, and add other pictures later in the same chat.
+
+**In the black window** (`ramyainfer chat`): type `/image` followed by the picture's file name, press **Enter**, then
+type your question:
+
+```
+> /image C:\Users\me\Pictures\cat.jpg
+(image added: 140 pieces, looked at in 360 ms; now type your question)
+> What is the cat doing?
+```
+
+Tip: drag the picture file from a folder into the black window to paste its full name. If the name has spaces, put
+it in quotes: `/image "C:\My Pictures\cat.jpg"`.
+
+Good to know:
+- Looking at a picture takes a moment (about a third of a second on a laptop for a normal photo; very large pictures
+  are scaled down to 768 x 768 pixels first, which takes about 2 seconds).
+- Small models describe pictures well but miss fine details; Qwen3.5-4B and 9B read text and count objects better.
+- A conversation with a picture cannot be saved with `/save` yet.
 
 ## Choosing a model
 
@@ -88,6 +117,19 @@ It lists the models that work with this program and tells you which ones fit you
 ```
 ramyainfer pull qwen3.5-4b
 ```
+
+The Qwen3.5 models also get their vision file (for pictures, see above); add `--no-vision` to skip it.
+
+**Any other model on Hugging Face.** Give its page name (the part after `huggingface.co/`) and, after a colon, the
+size you want:
+
+```
+ramyainfer pull unsloth/Qwen3.5-4B-GGUF:Q8_0
+```
+
+Without `:...` it picks `Q4_K_M` (a good balance of size and quality). If the name does not match a file, it lists
+the files the page has. The model must be a GGUF file of a kind this program supports
+(see [Supported models](#supported-models-and-formats)).
 
 | Your computer's memory | Good choice | Download |
 |---|---|---|
@@ -107,6 +149,8 @@ Enter. To pick one directly: `ramyainfer chat -m models\Qwen3.5-4B-Q4_K_M.gguf`.
 | `ramyainfer chat --think low` | the model thinks before answering (`off`, `low`, `medium`, `high`) |
 | `ramyainfer chat --system "Answer like a pirate."` | give the assistant standing instructions |
 | `/think low` (while chatting) | turn thinking on; `/think off` turns it off |
+| `/image photo.jpg` (while chatting) | show the model a picture, then ask about it |
+| `/save trip` and `/load trip` (while chatting) | keep a conversation and continue it later |
 | `ramyainfer serve` | a server that other apps can talk to, see [Part 2](#openai-compatible-server-serve) |
 
 ## If something goes wrong
@@ -122,6 +166,8 @@ Enter. To pick one directly: `ramyainfer chat -m models\Qwen3.5-4B-Q4_K_M.gguf`.
 | "Cannot listen on 127.0.0.1:8080" | The web chat is already open in another black window. Use that one, or type `ramyainfer web --port 8081`. |
 | The answer is cut off | Type `continue`, or start with a larger limit: `ramyainfer chat -n 4096`. |
 | Wrong or silly answers | Small models make mistakes (the tiny `qwen3.5-0.8b` even gets some sums wrong). Try a bigger model or `--think low`. |
+| "This model cannot see images" | The vision file is missing. Download the model again with `ramyainfer pull <name>` (it only fetches what is missing). |
+| "Could not read the image" | Use a JPG, PNG, BMP or GIF file. HEIC photos from iPhones and WEBP pictures need converting first (open and "Save as" PNG). |
 
 ---
 
@@ -134,6 +180,8 @@ Enter. To pick one directly: `ramyainfer chat -m models\Qwen3.5-4B-Q4_K_M.gguf`.
   `inkling2`, `inkling2_loop` (Inkling 2 Mini).
 - **Weight formats:** `Q8_0`, `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K`, `NVFP4`, `PQ2_0`, `PTQ1_0`, `F32`/`BF16`. Not yet:
   `IQ*`, `Q2_K`, `Q3_K`.
+- **Pictures:** Qwen3.5 dense models with their Qwen3-VL vision projector (`mmproj-*.gguf`,
+  `clip.projector_type = qwen3vl_merger`, F16/BF16/F32), tested with the 0.8B and 2B projectors.
 - **CPU:** x86-64 with AVX2 + FMA + F16C. AVX-VNNI (Intel 12th gen and newer) is used automatically.
 - **OS:** Windows 11 (native `IoRing` I/O), Windows 10 (overlapped I/O fallback), Linux x86-64.
 
@@ -184,7 +232,8 @@ Built programs in `build/`:
 | `chat [-m model]` | interactive chat in the terminal |
 | `web [-m model]` | server + opens the chat page in the browser |
 | `serve [-m model]` | OpenAI-compatible HTTP server (and the chat page at `/`) |
-| `pull [name]` | list / download tested models into `./models` (resumable; uses `curl` or `wget`) |
+| `pull [name]` | list / download tested models into `./models` (resumable; uses `curl` or `wget`), with their vision file |
+| `pull <owner>/<repo>[:QUANT]` | any GGUF repository on Hugging Face; default `Q4_K_M`, else `Q8_0`. Also fetches the repo's `mmproj` (F16) as `mmproj-<model>-F16.gguf`. `--no-vision` skips it. Split (`-00001-of-…`) files are not supported |
 | `run -m model -p "text"` | complete a raw prompt (no chat template) and print speed |
 | `bench -m model` | llama-bench-style prefill/decode benchmark |
 | `tokenize -m model -p "text"` | print token ids (like `llama-tokenize`) |
@@ -208,9 +257,35 @@ several give a numbered list.
 | `-n <tokens>` | 2048 | longest reply |
 | `--ctx <tokens>` | 4096 | conversation memory; older turns are dropped when it is full |
 | `-t <threads>`, `--gpu auto\|cuda\|vk\|off`, `--speculate` | auto | same as `run` |
+| `--draft auto\|off\|<model>` | `auto` | a small helper model that makes big ones answer faster, see [Faster answers from big models](#faster-answers-from-big-models) |
+| `--mmproj auto\|off\|<file>` | `auto` | vision file for pictures. `auto` looks next to the model and in `models/vision/` for an `mmproj*.gguf` whose name contains the model's name without its quantization (`Qwen3.5-4B` for `Qwen3.5-4B-Q4_K_M.gguf`) |
 | `--stats` / `--no-color` | stats on, color on | speed line after each reply / plain output |
 
-In-chat commands: `/think <level>`, `/system <text>`, `/reset`, `/save <name>`, `/load <name>`, `/stats`, `/exit`. A line ending in `\` continues on
+### Faster answers from big models
+
+A small model can guess the next few words and the big model checks all the guesses at once, which costs about
+the same as writing one word. It keeps only the guesses it would have written itself, so **the answer is exactly
+the same**, it just arrives sooner. `chat` and `serve` do this on their own (`--draft auto`) when the `models`
+folder has a Qwen3.5 model at least 5 times smaller than the one you chat with, for example
+Qwen3.5-0.8B next to `Qwen3.5-9B-Q4_K_M` (get it with `ramyainfer pull qwen3.5-0.8b`). The startup line
+names the helper ("draft model ...").
+
+Measured on a laptop (Core i5-13420H, 16 GB RAM), Qwen3.5-9B Q4_K_M with Qwen3.5-0.8B Q4_K_M helping, in tokens per second:
+
+| What you ask for | Without | With the helper |
+| :--- | :--- | :--- |
+| code | 7.2 | 10.7 (1.5x) |
+| explanations | 7.2 | 8.5 (1.2x) |
+| stories | 7.2 | 8.3 (1.15x) |
+
+Speeds are tokens per second (a token is about three quarters of a word). The downloaded 0.8B file (Q8_0) helps a
+little less than the Q4_K_M one used here (10.6 instead of 11.8 t/s for 9B in `run`). Qwen3.5-4B gains about 1.13x
+with the Q4_K_M helper (the Q8_0 one is too big a share of it, so `auto` skips that pair). For 2B and smaller the
+helper costs more than it saves. Bonsai has its own built-in helper (`--speculate`), and MoE models such as
+Qwen3.6-35B-A3B are left as they are. The helper uses 0.5–0.8 GB of RAM and is only loaded when at least 1 GB stays
+free. `--draft off` turns it off; `--draft <file>` picks one.
+
+In-chat commands: `/think <level>`, `/system <text>`, `/reset`, `/image <file>`, `/save <name>`, `/load <name>`, `/stats`, `/exit`. A line ending in `\` continues on
 the next line. **Ctrl+C** stops the current reply (the conversation continues); at the prompt it quits.
 
 The conversation is kept as the exact token history, so each new turn only processes the new tokens (the reply speed
@@ -231,6 +306,7 @@ line shows how many prompt tokens were new).
 | `--ctx <N>` | `4096` | KV cache capacity |
 | `--isa <tier>` | `auto` | `auto`, `avx_vnni`, `avx2`, `scalar` |
 | `--speculate` | off | lossless SuffixDecoding / MTP speculation (output identical to off) |
+| `--draft <model>` | none | lossless speculative decoding with a small draft model of the same family (`-md` also works). Qwen3.5-9B Q4_K_M + 0.8B Q4_K_M: 7.6 -> 11.8 t/s, identical output |
 | `--temp <T>`, `--top-k`, `--top-p`, `--min-p`, `--seed` | `0` (greedy) / 40 / 0.95 / 0.05 / 0 | sampling; the draw for each position depends only on `(seed, position)`, so `--speculate` stays identical when sampling |
 | `--repeat-penalty`, `--dry-multiplier`, ... | off | repetition control, see [Stopping repetition](#stopping-repetition) |
 | `--json-schema '<schema>'` / `--json-schema-file <f>` | off | output must be JSON matching the schema (`'{}'` = any JSON) |
@@ -289,7 +365,9 @@ the thinking is free text and the rule starts after it.
 .\build\ramyainfer.exe serve -m models\Qwen3.5-4B-Q4_K_M.packed --port 8080 --ctx 8192
 ```
 
-Options: `--host` (default `127.0.0.1`), `--port` (8080), `--ctx`, `-t`, `--gpu`, `--speculate`, `--alias <name>`,
+Options: `--host` (default `127.0.0.1`), `--port` (8080), `--ctx`, `-t`, `--gpu`, `--speculate`, `--draft` (as in
+`chat`; replies then report `draft_n` and `draft_n_accepted` in `timings`), `--cache-ram <MB>`, `--mmproj` (as in
+`chat`), `--alias <name>`,
 `--open` / `--no-open` (open the browser; `web` = `serve --open`), `--no-switch`, `--slot-save-path <folder>`
 (where saved conversations go, default `sessions`).
 
@@ -297,6 +375,38 @@ Options: `--host` (default `127.0.0.1`), `--port` (8080), `--ctx`, `-t`, `--gpu`
 reads what is new. Qwen3.5-family models re-write the previous answer slightly when it goes back in (the template
 drops the empty thinking block), so the server keeps a snapshot from just before that answer and continues from it:
 on a 4-turn chat the 4th message re-used 131 of its 216 prompt tokens instead of 0, with identical answers.
+
+**Long conversations keep going.** When a chat no longer fits the context (`--ctx`), the server leaves out the
+oldest turns (the system message and your latest message always stay) and keeps room for the reply. It drops a
+good chunk at once rather than one message per request, so the following requests can still re-use the cache.
+Responses say how many messages were left out (`timings.dropped_messages`). On Qwen3.5-0.8B with `--ctx 1024`,
+a 14-turn chat ran to the end; 11 of the 14 requests re-used the cache.
+
+**Several conversations at once.** When two apps (or two people) take turns talking to the same server, each
+request usually belongs to a different conversation. The server keeps the other conversations' memory in RAM
+(up to `--cache-ram` MB, default 2048; `0` turns it off) and switches to the right one in a few milliseconds, so
+every follow-up only reads what is new. Three interleaved 3-turn chats on Qwen3.5-2B: the third message of each
+re-used 90-97 of about 175 prompt tokens instead of 0 (prompt time 1.8 s -> 0.85 s), with identical answers.
+Conversations are only kept while at least 1 GB of RAM stays free; `POST /slots/0?action=erase` forgets them all.
+
+**Pictures.** With a vision file (see `--mmproj`), chat messages may contain images in OpenAI's format,
+`{"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}`, next to `{"type": "text", ...}` parts
+(several images per message and per conversation are fine; only `data:` URLs, the server does not download).
+Ollama's `"images": ["<base64>", ...]` works in `/api/chat` messages and `/api/generate`. `timings.image_ms` reports
+the time spent looking at new pictures. Each picture becomes one prompt token per 32 x 32 pixels after scaling
+(at most 768 x 768 = 576 tokens). The same picture sent again (as apps do with every follow-up) is not looked at
+again: the last 8 are kept, and the conversation's cache is reused as with text. `/props` reports
+`modalities.vision: true` so the web UI shows its attach button.
+
+Speed of looking at a picture, Qwen3.5-0.8B's projector on a Core i5-13420H (both engines on 8 threads, same file):
+
+| Picture | ramyainfer | llama.cpp b12669 (`llama-mtmd-cli`) |
+| :--- | :--- | :--- |
+| 448 x 320 (140 tokens) | 355 ms | 475 ms |
+| 768 x 768 (576 tokens) | 2.07 s | 2.53 s |
+
+Both engines describe the test pictures correctly. The wording of an answer can differ a little, because the
+arithmetic runs in a different order.
 
 **Switching models without restarting.** `GET /v1/models` (and Ollama's `/api/tags`) lists every model in the
 `models` folder, the loaded one first. A request whose `"model"` names another of them, by file name
@@ -311,7 +421,7 @@ the previous one is loaded again and the request gets an error. `--no-switch` ke
 | `GET /health`, `GET /v1/models`, `GET /props` | liveness; the loaded model (`--alias` renames it) and the other models in `models` (`status.value` `loaded` / `unloaded`); llama-server-style props: context size, `chat_template`, `chat_template_caps` (Inkling lists effort levels), plus `chat_format`, `architecture`, `description` |
 | `GET /slots` | one slot; `is_processing` while a reply is generated |
 | `POST /slots/0?action=save` / `restore` / `erase` | llama-server-style: `{"filename": "name.bin"}` saves the conversation the model holds to the `--slot-save-path` folder, or loads it back so the next request carrying that conversation continues without re-reading it; `erase` forgets it. A file only loads into the model that saved it. Not available while a CUDA GPU holds the model |
-| `POST /v1/chat/completions` | `messages`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `max_tokens` / `max_completion_tokens`, `stop`, `stream`, `stream_options.include_usage`. Thinking: `reasoning_effort` (`none`, `low`, `medium`, `high`) or `chat_template_kwargs.enable_thinking` / `enable_thinking`. Default = the model template's default (Qwen3.5: off; Qwen3, Qwen3.6, Bonsai: on — Bonsai at its xhigh effort; Inkling: high). |
+| `POST /v1/chat/completions` | `messages` (text, or `text` + `image_url` parts), `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `max_tokens` / `max_completion_tokens`, `stop`, `stream`, `stream_options.include_usage`. Thinking: `reasoning_effort` (`none`, `low`, `medium`, `high`) or `chat_template_kwargs.enable_thinking` / `enable_thinking`. Default = the model template's default (Qwen3.5: off; Qwen3, Qwen3.6, Bonsai: on — Bonsai at its xhigh effort; Inkling: high). |
 | `POST /v1/completions` | raw `prompt`, same sampling fields |
 | JSON output (both endpoints above) | `response_format: {"type": "json_object"}` (any JSON object), `{"type": "json_object", "schema": {...}}` or `{"type": "json_schema", "json_schema": {"schema": {...}}}` (OpenAI), `json_schema` / `grammar` (llama-server) |
 | Repetition (both endpoints above) | `repeat_penalty`, `repeat_last_n`, `presence_penalty`, `frequency_penalty`, `dry_multiplier`, `dry_base`, `dry_allowed_length`, `dry_penalty_last_n`, `dry_sequence_breakers` |
@@ -371,12 +481,12 @@ JavaScript libraries, ...) work unchanged. Start it on Ollama's port:
 
 | Endpoint | Notes |
 | :--- | :--- |
-| `POST /api/chat` | `messages`, `stream` (default true, one JSON object per line), `think` (`true`/`false` or `"low"`/`"medium"`/`"high"`), `format` (`"json"` or a JSON schema), `options` (`temperature`, `top_p`, `top_k`, `min_p`, `seed`, `num_predict`, `stop`, `repeat_penalty`, `repeat_last_n`, `presence_penalty`, `frequency_penalty`), `logprobs` + `top_logprobs`, `tools` (calls come back in `message.tool_calls`; send results as `{"role": "tool", "tool_name": ..., "content": ...}`) |
+| `POST /api/chat` | `messages` (with `images`), `stream` (default true, one JSON object per line), `think` (`true`/`false` or `"low"`/`"medium"`/`"high"`), `format` (`"json"` or a JSON schema), `options` (`temperature`, `top_p`, `top_k`, `min_p`, `seed`, `num_predict`, `stop`, `repeat_penalty`, `repeat_last_n`, `presence_penalty`, `frequency_penalty`), `logprobs` + `top_logprobs`, `tools` (calls come back in `message.tool_calls`; send results as `{"role": "tool", "tool_name": ..., "content": ...}`) |
 | `POST /api/generate` | `prompt`, `system`, `raw`, plus the fields above; the reply is in `response`, thinking in `thinking` |
 | `GET /api/tags`, `GET /api/ps`, `POST /api/show`, `GET /api/version` | the models in `models` (`tags`), the loaded one (`ps`), its template and context length (`show`) |
 
 The `model` field picks the model, as described above for `/v1/models`. `/api/pull`, `/api/embed` and the other model-management
-endpoints return 501.
+endpoints return 501 (use `ramyainfer pull` to download).
 
 ## Model files: `.gguf` and `.packed`
 
@@ -406,7 +516,8 @@ automatically the first time; `chat`/`web`/`serve` load a `.gguf` directly too.
 
 The suites expect models in `models\` (or `$RI_MODELS_DIR` on Linux): `Qwen3.5-0.8B-Q8_0.packed` for the Slice 1–2,
 feature and chat suites (`ramyainfer pull qwen3.5-0.8b`, then `ramyainfer pack`), plus Qwen3.5 / Bonsai / MoE models
-for `test_slice3 --real`. Suites skip the tests whose model is missing.
+for `test_slice3 --real`, `Qwen3.5-0.8B-Q4_K_M.packed` (draft-model test) and `vision/mmproj-Qwen3.5-0.8B-F16.gguf`
+(picture test). Suites skip the tests whose model is missing.
 
 ```powershell
 .\build\test_slice1.exe          # hardware probe, 0% idle CPU, IoRing, MemoryGovernor, .packed SHA-256, 1000 crash trials
@@ -417,7 +528,7 @@ for `test_slice3 --real`. Suites skip the tests whose model is missing.
 .\build\test_inkling2.exe        # Inkling2 looped SWA/full attention, ShortConv, NVFP4/Q5_K/Q8_0, MoE cache
 .\build\test_slice4.exe          # Vulkan compute (F32 + Q8_0 panels, chunking, GPU vs CPU)
 .\build\test_cuda.exe            # NVIDIA only: CUDA kernels and whole-model GPU decode vs CPU
-.\build\test_features.exe        # penalties + DRY, GBNF / JSON Schema, logprobs; lossless with speculation
+.\build\test_features.exe        # penalties + DRY, GBNF / JSON Schema, logprobs, draft model, pictures; lossless with speculation
 .\build\test_chat.exe            # tool-call parsing, template rendering, thinking / answer / tool-call splitting
 ```
 

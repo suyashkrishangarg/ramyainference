@@ -50,7 +50,9 @@ inline int WSAGetLastError() { return errno; }
 #include <atomic>
 #include <cctype>
 #include <cmath>
+#include <array>
 #include <filesystem>
+#include <functional>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -167,13 +169,61 @@ bool get_bool(const JsonValue& v, const char* key, bool def) {
     return def;
 }
 
-std::string content_text(const JsonValue& m, const char* key) {
+std::string base64_decode(std::string_view in, bool& ok) {
+    static const auto table = [] {
+        std::array<int8_t, 256> t{};
+        t.fill(-1);
+        const char* a = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        for (int i = 0; i < 64; ++i) t[static_cast<uint8_t>(a[i])] = static_cast<int8_t>(i);
+        t['-'] = 62; t['_'] = 63; // URL-safe alphabet too
+        return t;
+    }();
+    std::string out;
+    out.reserve(in.size() * 3 / 4);
+    uint32_t acc = 0;
+    int bits = 0;
+    ok = true;
+    for (char ch : in) {
+        if (ch == '=' || ch == '\r' || ch == '\n' || ch == ' ') continue;
+        const int8_t v = table[static_cast<uint8_t>(ch)];
+        if (v < 0) { ok = false; return {}; }
+        acc = (acc << 6) | static_cast<uint32_t>(v);
+        bits += 6;
+        if (bits >= 8) { bits -= 8; out.push_back(static_cast<char>((acc >> bits) & 0xFF)); }
+    }
+    return out;
+}
+
+// Message content: a string, or OpenAI parts [{type:"text", text}, {type:"image_url", image_url:{url}}]. Images
+// (data: URLs) are marked in the text with kImageMarker and their bytes appended to `images`.
+std::string content_text(const JsonValue& m, const char* key, std::vector<std::string>* images = nullptr,
+                         std::string* error = nullptr) {
     std::string content;
     if (const JsonValue* c = m.get(key)) {
         if (c->as_string()) {
             content = *c->as_string();
-        } else if (const JsonArray* parts = c->as_array()) { // [{type:"text", text:"..."}]
-            for (const JsonValue& part : *parts) content += get_str(part, "text");
+        } else if (const JsonArray* parts = c->as_array()) {
+            for (const JsonValue& part : *parts) {
+                const std::string type = get_str(part, "type");
+                if (type == "image_url" || type == "input_image" || type == "image") {
+                    std::string url;
+                    if (const JsonValue* iu = part.get("image_url")) url = iu->as_string() ? *iu->as_string() : get_str(*iu, "url");
+                    if (url.empty()) url = get_str(part, "url", get_str(part, "image"));
+                    if (!images) continue;
+                    const size_t comma = url.find(',');
+                    if (!url.starts_with("data:") || comma == std::string::npos || url.find(";base64") > comma) {
+                        if (error) *error = "images must be sent inline as data: URLs (data:image/png;base64,...)";
+                        return {};
+                    }
+                    bool ok = false;
+                    std::string bytes = base64_decode(std::string_view(url).substr(comma + 1), ok);
+                    if (!ok || bytes.empty()) { if (error) *error = "an image's base64 data is invalid"; return {}; }
+                    images->push_back(std::move(bytes));
+                    content += kImageMarker;
+                } else {
+                    content += get_str(part, "text");
+                }
+            }
         }
     }
     return content;
@@ -417,6 +467,46 @@ Result<void> ensure_model(ServerState& st, const std::string& requested) {
 }
 
 // template_only: llama-server's /apply-template, which returns the prompt a chat request renders to.
+// A conversation longer than the context: drop whole old turns (a user message with the replies and tool results
+// that follow it), keeping the system messages and the latest user turn. The cut is made in steps of a quarter of
+// the context, measured on each message alone, so it stays at the same message while the conversation grows by
+// a few turns: the cached prefix keeps matching instead of every request being read again from the start.
+// Returns how many messages were dropped; `count` renders and measures a message list.
+size_t drop_old_turns(std::vector<ChatMessage>& cm, size_t limit, const Tokenizer& tok,
+                      const std::function<size_t(const std::vector<ChatMessage>&)>& count) {
+    size_t full = count(cm);
+    if (full <= limit) return 0;
+    size_t head = 0;
+    while (head < cm.size() && (cm[head].role == "system" || cm[head].role == "developer")) ++head;
+    std::vector<size_t> starts; // turn starts after the system messages
+    for (size_t i = head; i < cm.size(); ++i)
+        if (cm[i].role == "user") starts.push_back(i);
+    if (starts.size() < 2) return 0; // only the latest turn: nothing to drop
+    auto est = [&](const ChatMessage& m) {
+        std::string t = m.content + m.reasoning;
+        for (const ToolCall& c : m.tool_calls) t += c.name + c.arguments;
+        return tok.encode(t, false).size() + 8;
+    };
+    const size_t step = (std::max)(size_t(256), limit / 4);
+    const size_t target = ((full - limit + step - 1) / step) * step;
+    size_t cut = starts.back(), dropped_est = 0; // the first turn start once `target` tokens are dropped
+    for (size_t i = head; i < starts.back(); ++i) {
+        dropped_est += est(cm[i]);
+        if (dropped_est >= target && cm[i + 1].role == "user") { cut = i + 1; break; }
+    }
+    size_t dropped = cut - head;
+    cm.erase(cm.begin() + static_cast<ptrdiff_t>(head), cm.begin() + static_cast<ptrdiff_t>(cut));
+    while (count(cm) > limit) { // the estimate was short: drop one more turn
+        size_t next = 0;
+        for (size_t i = head + 1; i < cm.size(); ++i)
+            if (cm[i].role == "user") { next = i; break; }
+        if (next == 0) break;
+        dropped += next - head;
+        cm.erase(cm.begin() + static_cast<ptrdiff_t>(head), cm.begin() + static_cast<ptrdiff_t>(next));
+    }
+    return dropped;
+}
+
 void handle_generate(SOCKET s, ServerState& st, const JsonValue& body, bool chat, Api api = Api::OpenAI,
                      bool template_only = false) {
     const bool ollama = api != Api::OpenAI;
@@ -441,6 +531,8 @@ void handle_generate(SOCKET s, ServerState& st, const JsonValue& body, bool chat
     const ChatStyle style = engine.style();
 
     std::string prompt;
+    size_t dropped_messages = 0; // old turns left out so the conversation fits the context
+    std::vector<std::string> images; // image files of the messages kept, in prompt order
     Reasoning reasoning = Reasoning::Off;
     // Function calling: OpenAI "tools" (also Ollama's). tool_choice "none" leaves them out of the prompt.
     std::vector<JsonValue> tools;
@@ -465,7 +557,9 @@ void handle_generate(SOCKET s, ServerState& st, const JsonValue& body, bool chat
         for (const JsonValue& m : *msgs->as_array()) {
             ChatMessage x;
             x.role = get_str(m, "role", "user");
-            x.content = content_text(m, "content");
+            std::string img_err;
+            x.content = content_text(m, "content", &x.images, &img_err);
+            if (!img_err.empty()) { send_error(s, 400, "Bad Request", img_err); return; }
             x.reasoning = content_text(m, "reasoning_content");
             x.name = get_str(m, "name", get_str(m, "tool_name"));
             x.tool_call_id = get_str(m, "tool_call_id");
@@ -484,7 +578,16 @@ void handle_generate(SOCKET s, ServerState& st, const JsonValue& body, bool chat
             cm.push_back(std::move(x));
         }
         reasoning = request_reasoning(body, style, engine.template_traits());
+        if (!template_only) { // leave room for the reply: what was asked for, at most a quarter of the context
+            const size_t ctx = engine.context();
+            const double asked = get_num(body, "max_completion_tokens", get_num(body, "max_tokens", get_num(body, "n_predict", -1)));
+            const size_t reserve = (std::min)(ctx / 4, asked > 0 ? static_cast<size_t>(asked) : ctx / 4);
+            dropped_messages = drop_old_turns(cm, ctx - reserve - 1, tok, [&](const std::vector<ChatMessage>& v) {
+                return tok.encode(render_chat(style, v, reasoning, tools, &engine.template_traits()), true).size();
+            });
+        }
         prompt = render_chat(style, cm, reasoning, tools, &engine.template_traits());
+        for (ChatMessage& m : cm) for (std::string& im : m.images) images.push_back(std::move(im));
         if (template_only) {
             send_response(s, 200, "OK", "{\"prompt\":\"" + json_escape(prompt) + "\"}");
             return;
@@ -554,6 +657,24 @@ void handle_generate(SOCKET s, ServerState& st, const JsonValue& body, bool chat
 
     std::vector<int32_t> ids = tok.encode(prompt, true);
     if (ids.empty()) { send_error(s, 400, "Bad Request", "prompt tokenized to nothing"); return; }
+    double image_ms = 0.0;
+    if (!images.empty()) {
+        if (!engine.can_see_images()) {
+            send_error(s, 400, "Bad Request", "this model cannot see images: put its vision projector (mmproj-<model>-F16.gguf) "
+                                              "next to the model file, or pass --mmproj <file>");
+            return;
+        }
+        std::vector<VisionImage> enc;
+        for (const std::string& bytes : images) {
+            auto r = engine.encode_image(bytes);
+            if (!r) { send_error(s, 400, "Bad Request", r.error().message); return; }
+            image_ms += r->encode_ms;
+            enc.push_back(std::move(*r));
+        }
+        auto placed = engine.place_images(ids, std::move(enc));
+        if (!placed) { send_error(s, 400, "Bad Request", placed.error().message); return; }
+        ids = std::move(*placed);
+    }
     const size_t ctx = engine.context();
     if (ids.size() + 1 >= ctx) {
         send_error(s, 400, "Bad Request", "the conversation (" + std::to_string(ids.size()) +
@@ -846,13 +967,18 @@ void handle_generate(SOCKET s, ServerState& st, const JsonValue& body, bool chat
     const std::string usage = "{\"prompt_tokens\":" + std::to_string(ids.size()) +
                               ",\"completion_tokens\":" + std::to_string(gr->generated_tokens) +
                               ",\"total_tokens\":" + std::to_string(ids.size() + gr->generated_tokens) + "}";
-    char tbuf[320];
+    char tbuf[400];
     std::snprintf(tbuf, sizeof(tbuf),
                   "{\"cache_n\":%zu,\"prompt_n\":%zu,\"prompt_ms\":%.2f,\"prompt_per_second\":%.3f,"
-                  "\"predicted_n\":%zu,\"predicted_ms\":%.2f,\"predicted_per_second\":%.3f}",
+                  "\"predicted_n\":%zu,\"predicted_ms\":%.2f,\"predicted_per_second\":%.3f",
                   gr->reused_tokens, gr->prompt_tokens - gr->reused_tokens, gr->prefill_ms, gr->prefill_tps,
                   gr->generated_tokens, gr->decode_ms, gr->decode_tps);
-    const std::string timings = tbuf;
+    std::string timings = tbuf;
+    if (dropped_messages > 0) timings += ",\"dropped_messages\":" + std::to_string(dropped_messages);
+    if (image_ms > 0.0) { char ib[48]; std::snprintf(ib, sizeof(ib), ",\"image_ms\":%.2f", image_ms); timings += ib; }
+    if (gr->draft_n > 0) // llama-server's names
+        timings += ",\"draft_n\":" + std::to_string(gr->draft_n) + ",\"draft_n_accepted\":" + std::to_string(gr->draft_accepted);
+    timings += "}";
     if (ollama) {
         const double total_ms = std::chrono::duration<double, std::milli>(clock::now() - t_start).count();
         char ob[400];
@@ -960,7 +1086,8 @@ std::string props_json(const ServerState& st) {
                     "\"n_ctx\":" + n_ctx + "},";
     j += "\"total_slots\":1,\"model_alias\":\"" + json_escape(st.model_id) + "\",\"model_path\":\"" +
          json_escape(st.model_id) + "\",";
-    j += "\"modalities\":{\"vision\":false,\"video\":false,\"audio\":false},"
+    j += std::string("\"modalities\":{\"vision\":") + (e.can_see_images() ? "true" : "false") +
+         ",\"video\":false,\"audio\":false},"
          "\"endpoint_slots\":true,\"endpoint_props\":false,\"endpoint_metrics\":false,\"ui\":true,\"ui_settings\":{},";
     j += "\"chat_template\":\"" + json_escape(e.chat_template()) + "\",";
     // Thinking: Qwen has on/off (the UI's Off / Low / Medium / High all map to on); Inkling has effort levels.
@@ -1042,13 +1169,14 @@ std::string models_json(const ServerState& st) {
     for (const ListedModel& m : listed_models(st)) {
         const std::string id = json_escape(m.id);
         const std::string ctx = m.loaded ? ",\"n_ctx\":" + std::to_string(st.engine->context()) : std::string();
+        const bool sees = m.loaded && st.engine->can_see_images();
         if (!data.empty()) { data += ","; models += ","; }
         data += "{\"id\":\"" + id + "\",\"aliases\":[\"" + id + "\"],\"tags\":[],\"object\":\"model\","
-                "\"architecture\":{\"input_modalities\":[\"text\"],\"output_modalities\":[\"text\"]},\"created\":" +
+                "\"architecture\":{\"input_modalities\":[\"text\"" + (sees ? ",\"image\"" : "") + "],\"output_modalities\":[\"text\"]},\"created\":" +
                 std::to_string(unix_now()) + ",\"owned_by\":\"ramyainfer\",\"status\":{\"value\":\"" +
                 (m.loaded ? "loaded" : "unloaded") + "\"},\"meta\":{\"size\":" + std::to_string(m.bytes) + ctx + "}}";
         models += "{\"name\":\"" + id + "\",\"model\":\"" + id + "\",\"type\":\"model\","
-                  "\"capabilities\":[\"completion\"],\"details\":{\"format\":\"gguf\"}}";
+                  "\"capabilities\":[\"completion\"" + (sees ? ",\"vision\"" : "") + "],\"details\":{\"format\":\"gguf\"}}";
     }
     return "{\"object\":\"list\",\"data\":[" + data + "],\"models\":[" + models + "]}";
 }
@@ -1062,6 +1190,25 @@ void with_json(SOCKET s, const HttpRequest& req, F&& f) {
 
 // Ollama request -> the OpenAI-shaped body handle_generate reads. /api/generate becomes a chat turn
 // (system + prompt) unless "raw" is set, in which case the prompt goes to the model as is.
+// Ollama sends images as base64 strings next to the text; as OpenAI content parts: the images, then the text.
+JsonValue ollama_content(const std::string& text, const JsonValue* images) {
+    if (!images || !images->as_array() || images->as_array()->empty()) return JsonValue{text};
+    JsonArray parts;
+    for (const JsonValue& im : *images->as_array()) {
+        if (!im.as_string()) continue;
+        JsonObject url, part;
+        url["url"] = JsonValue{"data:image/*;base64," + *im.as_string()};
+        part["type"] = JsonValue{std::string("image_url")};
+        part["image_url"] = JsonValue{url};
+        parts.push_back(JsonValue{part});
+    }
+    JsonObject tp;
+    tp["type"] = JsonValue{std::string("text")};
+    tp["text"] = JsonValue{text};
+    parts.push_back(JsonValue{tp});
+    return JsonValue{parts};
+}
+
 JsonValue ollama_to_openai(const JsonValue& in, bool is_chat, bool& as_chat) {
     JsonObject out;
     if (is_chat) {
@@ -1070,7 +1217,7 @@ JsonValue ollama_to_openai(const JsonValue& in, bool is_chat, bool& as_chat) {
             for (const JsonValue& x : *m->as_array()) {
                 JsonObject mo;
                 mo["role"] = JsonValue{get_str(x, "role", "user")};
-                mo["content"] = JsonValue{get_str(x, "content")};
+                mo["content"] = ollama_content(get_str(x, "content"), x.get("images"));
                 if (const JsonValue* th = x.get("thinking"); th && th->as_string()) mo["reasoning_content"] = *th;
                 for (const char* k : {"tool_calls", "tool_name", "tool_call_id", "name"})
                     if (const JsonValue* v = x.get(k)) mo[k] = *v;
@@ -1093,7 +1240,7 @@ JsonValue ollama_to_openai(const JsonValue& in, bool is_chat, bool& as_chat) {
         }
         JsonObject m;
         m["role"] = JsonValue{std::string("user")};
-        m["content"] = JsonValue{get_str(in, "prompt")};
+        m["content"] = ollama_content(get_str(in, "prompt"), in.get("images"));
         msgs.push_back(JsonValue{m});
         out["messages"] = JsonValue{msgs};
         as_chat = true;
@@ -1175,8 +1322,8 @@ std::string ollama_models_json(const ServerState& st, bool running) {
 std::string ollama_show_json(const ServerState& st) {
     return "{\"modelfile\":\"\",\"parameters\":\"\",\"template\":\"" + json_escape(st.engine->chat_template()) +
            "\",\"details\":" + ollama_details(st.model_id) + ",\"model_info\":{\"general.context_length\":" +
-           std::to_string(st.engine->context()) + "},\"capabilities\":[\"completion\"" +
-           ",\"thinking\"" + "]}";
+           std::to_string(st.engine->context()) + "},\"capabilities\":[\"completion\",\"thinking\",\"tools\"" +
+           (st.engine->can_see_images() ? ",\"vision\"" : "") + "]}";
 }
 
 void handle_client(SOCKET s, ServerState& st) {
@@ -1296,6 +1443,9 @@ int run_server(const ServeOptions& opt) {
     eo.mem_mode = opt.mem_mode;
     eo.gpu_mode = opt.gpu_mode;
     eo.speculate = opt.speculate;
+    eo.draft = opt.draft;
+    eo.cache_ram_mb = opt.cache_ram_mb;
+    eo.mmproj = opt.mmproj;
     std::fprintf(stderr, "Loading the model ...\n");
     auto er = load_chat_engine(eo);
     if (!er) {
@@ -1369,6 +1519,11 @@ int cmd_serve(int argc, char** argv, bool web) {
         else if (a == "--mem-mode") { const std::string v = next(); o.mem_mode = v == "ram" ? Qwen35MemMode::RamOnly : v == "hybrid" ? Qwen35MemMode::HybridMap : v == "stream" ? Qwen35MemMode::StreamIoRing : Qwen35MemMode::Auto; }
         else if (a == "--gpu") { if (!vk::parse_gpu_mode(next(), o.gpu_mode)) { std::fprintf(stderr, "--gpu takes auto|cuda|vk|off\n"); return 1; } }
         else if (a == "--speculate") o.speculate = true;
+        else if (a == "--draft" || a == "-md") o.draft = next();
+        else if (a == "--no-draft") o.draft = "off";
+        else if (a == "--cache-ram" || a == "-cram") o.cache_ram_mb = static_cast<uint32_t>(std::atoi(next()));
+        else if (a == "--mmproj" || a == "-mm") o.mmproj = next();
+        else if (a == "--no-mmproj") o.mmproj = "off";
         else if (a == "--alias") o.model_id = next();
         else if (a == "--open") o.open_browser = true;
         else if (a == "--no-open") o.open_browser = false;
@@ -1376,7 +1531,7 @@ int cmd_serve(int argc, char** argv, bool web) {
         else if (a == "--slot-save-path") o.slot_save_path = next();
         else if (a == "-h" || a == "--help") {
             std::printf("ramyainfer %s [-m model] [--host 127.0.0.1] [--port 8080] [--ctx 4096] [-t threads]\n"
-                        "               [--gpu auto|cuda|vk|off] [--speculate] [--alias name] [--%s] [--no-switch]\n"
+                        "               [--gpu auto|cuda|vk|off] [--speculate] [--draft auto|off|PATH] [--cache-ram MB] [--mmproj auto|off|FILE] [--alias name] [--%s] [--no-switch]\n"
                         "Without -m it uses the model in the 'models' folder (or asks which one).\n"
                         "A request naming another model in the 'models' folder (\"model\": \"Qwen3.5-2B-Q8_0\" or\n"
                         "\"qwen3.5-2b\") loads it in place of the current one; --no-switch keeps the first model.\n"

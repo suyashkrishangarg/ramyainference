@@ -13,6 +13,7 @@
 #include "gpu_vk/vk_backend.hpp"
 #include "jit_x86/cpu_probe.hpp"
 #include "models/qwen35.hpp"
+#include "models/vision.hpp"
 #include "tokenizer/tokenizer.hpp"
 
 #include <cstdint>
@@ -49,7 +50,20 @@ struct EngineOptions {
     Qwen35MemMode mem_mode = Qwen35MemMode::Auto;
     vk::GpuMode   gpu_mode = vk::GpuMode::Auto;
     bool          speculate = false;
+    // Draft model for speculative decoding: "auto" (the smallest Qwen3.5 model next to the main one, used only
+    // where it pays off: a dense model at least 5x its size), "off", or a model path.
+    std::string   draft = "auto";
+    // RAM for keeping other conversations' caches (MiB, 0 = off): a request that continues one of them picks
+    // it up instead of re-reading the whole conversation (several apps or users talking to one server).
+    uint32_t      cache_ram_mb = 2048;
+    // Vision projector for image input: "auto" (an mmproj*.gguf next to the model whose name contains the model's
+    // base name, e.g. mmproj-Qwen3.5-0.8B-F16.gguf), "off", or a path. Loaded on the first image.
+    std::string   mmproj = "auto";
+    uint32_t      image_max_pixels = 768 * 768;
 };
+
+// Text marking one image in a rendered prompt (Qwen3.5 template); place_images() expands it.
+inline constexpr const char* kImageMarker = "<|vision_start|><|image_pad|><|vision_end|>";
 
 struct EngineResult {
     size_t prompt_tokens = 0;
@@ -57,7 +71,8 @@ struct EngineResult {
     size_t generated_tokens = 0; // not counting the end-of-turn token
     double prefill_ms = 0.0, prefill_tps = 0.0;
     double decode_ms = 0.0, decode_tps = 0.0;
-    bool   ended_turn = false;   // the model ended its turn (vs. hitting max tokens or a stop request)
+    bool   ended_turn = false;
+    size_t draft_n = 0, draft_accepted = 0; // speculative decoding: tokens proposed / kept   // the model ended its turn (vs. hitting max tokens or a stop request)
 };
 
 class ChatEngine {
@@ -80,6 +95,17 @@ public:
         return fail("restoring a conversation is not supported for this model yet");
     }
     virtual void clear_state() {}
+
+    // Image input. can_see_images(): a vision projector was found for this model. encode_image(): decode and
+    // encode one image file (PNG/JPEG/...). place_images(): the prompt has one <|image_pad|> per image, in order;
+    // returns the prompt with each expanded to the image's size, and the next generate() uses the images.
+    virtual bool can_see_images() const { return false; }
+    virtual Result<VisionImage> encode_image(const std::string& /*file_bytes*/) {
+        return fail("this model cannot see images (it needs its vision projector, an mmproj .gguf file)");
+    }
+    virtual Result<std::vector<int32_t>> place_images(const std::vector<int32_t>& /*ids*/, std::vector<VisionImage> /*imgs*/) {
+        return fail("this model cannot see images");
+    }
 
     ChatStyle style() const { return style_; }
     const std::string& arch() const { return arch_; }
@@ -113,6 +139,7 @@ struct ChatMessage {
     std::vector<ToolCall> tool_calls; // assistant: the calls it made
     std::string name;         // tool: the function whose result this is
     std::string tool_call_id; // tool: the call it answers
+    std::vector<std::string> images; // image files (PNG/JPEG bytes) marked in `content` by kImageMarker, in order
 };
 
 // Thinking: off = answer directly; low/medium/high = think first (Inkling uses the level as its effort,

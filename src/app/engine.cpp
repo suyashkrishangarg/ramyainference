@@ -1,4 +1,5 @@
 #include "app/engine.hpp"
+#include "app/model_store.hpp"
 
 #include "core/gguf.hpp"
 #include "core/packed_format.hpp"
@@ -6,8 +7,16 @@
 #include "models/qwen35.hpp"
 
 #include <cstdio>
+#include <cwctype>
 #include <filesystem>
 #include <string_view>
+
+#include "xxhash.h"
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace winfer {
 
@@ -19,6 +28,17 @@ std::string narrow_name(const std::wstring& path) {
     std::string out;
     for (wchar_t c : base) out.push_back((c >= 32 && c < 127) ? static_cast<char>(c) : '?');
     return out;
+}
+
+uint64_t available_ram_bytes() {
+#ifdef _WIN32
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    return GlobalMemoryStatusEx(&ms) ? ms.ullAvailPhys : 0;
+#else
+    const long pages = sysconf(_SC_AVPHYS_PAGES), page = sysconf(_SC_PAGESIZE);
+    return (pages > 0 && page > 0) ? static_cast<uint64_t>(pages) * static_cast<uint64_t>(page) : 0;
+#endif
 }
 
 struct ModelHeader {
@@ -52,6 +72,9 @@ public:
         rc.gpu_mode = o.gpu_mode;
         if (auto r = model_.load(o.model_path, rc); !r) return r.error();
         speculate_ = o.speculate;
+        stash_budget_ = static_cast<uint64_t>(o.cache_ram_mb) << 20;
+        find_mmproj(o);
+        if (auto r = load_draft(o, arch, rc); !r) return r.error();
         arch_ = arch;
         set_file_info(o.model_path, tmpl);
         // Qwen3.5-family templates (Qwen3.5, Qwen3.6, Bonsai) prefill "<think>\n" when thinking is on; Qwen3
@@ -62,6 +85,8 @@ public:
         std::snprintf(buf, sizeof(buf), "%s (%s, context %u) loaded in %.1f s",
                       narrow_name(o.model_path).c_str(), arch.c_str(), o.max_context, model_.load_stats().load_ms / 1000.0);
         desc_ = buf;
+        if (draft_) desc_ += ", draft model " + narrow_name(draft_path_);
+        if (!mmproj_path_.empty()) desc_ += ", sees images (" + narrow_name(mmproj_path_) + ")";
         return {};
     }
     const Tokenizer& tokenizer() const override { return model_.tokenizer(); }
@@ -74,10 +99,13 @@ public:
         if (!r) return r.error();
         return model_.state_tokens();
     }
-    void clear_state() override { model_.reset_state(); }
+    void clear_state() override { model_.reset_state(); stash_.clear(); stash_bytes_ = 0; }
     Result<EngineResult> generate(const std::vector<int32_t>& ids, size_t max_new, const SamplerParams& sp,
                                   const std::function<void(int32_t)>& on_token) override {
         EngineResult er;
+        if (auto r = model_.set_images(std::move(pending_images_)); !r) { pending_images_.clear(); return r.error(); }
+        pending_images_.clear();
+        pick_conversation(ids);
         auto gr = model_.generate(ids, max_new, speculate_, sp, [&](int32_t t) {
             if (is_end_token(t)) { er.ended_turn = true; return; }
             ++er.generated_tokens;
@@ -90,11 +118,217 @@ public:
         er.prefill_tps = gr->prefill_tps;
         er.decode_ms = gr->decode_ms;
         er.decode_tps = gr->decode_tps;
+        er.draft_n = gr->spec_drafted;
+        er.draft_accepted = gr->spec_accepted;
         return er;
     }
 
 private:
+    // Speculative decoding with a small model of the same family. It pays off when the main model is much
+    // slower than the draft: measured on Qwen3.5 (0.8B Q4_K_M drafting), 9B Q4_K_M 7.6 -> 11.8 t/s, 4B 13.5 ->
+    // 15.3, but 2B Q8_0 22.8 -> 18.4. Models with an MTP head (Bonsai) draft better on their own, and MoE models
+    // touch more experts per verify batch, so "auto" leaves them alone.
+    Result<void> load_draft(const EngineOptions& o, const std::string& arch, const Qwen35RunConfig& rc) {
+        if (o.draft == "off" || o.draft.empty()) return {};
+        const bool automatic = (o.draft == "auto");
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        std::wstring pick;
+        if (automatic) {
+            if (arch != "qwen35" || model_.config().moe || model_.load_stats().mtp_loaded || o.speculate ||
+                model_.cuda_active())
+                return {};
+            const uint64_t main_bytes = fs::file_size(fs::path(o.model_path), ec);
+            if (ec) return {};
+            uint64_t best = 0;
+            for (const auto& de : fs::directory_iterator(fs::path(o.model_path).parent_path(), ec)) {
+                const fs::path& p = de.path();
+                const std::wstring name = p.filename().wstring();
+                if (p.extension() != L".packed" || !name.starts_with(L"Qwen3.5-") || fs::equivalent(p, fs::path(o.model_path), ec))
+                    continue;
+                const uint64_t b = de.file_size(ec);
+                if (ec || b == 0 || b * 5 > main_bytes) continue;
+                if (best == 0 || b < best) { best = b; pick = p.wstring(); }
+            }
+            if (pick.empty()) return {};
+            if (available_ram_bytes() < best + (1ull << 30)) return {}; // keep 1 GB free beyond it
+        } else {
+            pick = fs::path(std::u8string(o.draft.begin(), o.draft.end())).wstring();
+        }
+        Qwen35RunConfig dc;
+        dc.max_context = rc.max_context;
+        dc.threads = rc.threads;
+        dc.max_isa = rc.max_isa;
+        dc.use_mtp = false;
+        dc.gpu_mode = vk::GpuMode::Off;
+        auto d = std::make_unique<Qwen35Model>();
+        if (auto r = d->load(pick, dc); !r) {
+            if (automatic) return {};
+            return fail("draft model: " + r.error().message);
+        }
+        if (auto r = model_.set_draft_model(d.get()); !r) {
+            if (automatic) return {};
+            return fail("draft model: " + r.error().message);
+        }
+        draft_ = std::move(d);
+        draft_path_ = pick;
+        return {};
+    }
+
+    // Other conversations' caches, most recently used last. Before a request: if a stored conversation serves
+    // more of the prompt than the live cache, swap it in (copying ~tens of MB, versus re-reading thousands of
+    // tokens); if the request has little to do with the live conversation, keep that one for later.
+    struct Stashed {
+        std::vector<int32_t> tokens;
+        size_t ckpt = 0;
+        std::string blob;
+    };
+    void stash_live() {
+        if (model_.state_tokens().size() < 64) return; // not worth keeping
+        auto blob = model_.serialize_state(true);
+        if (!blob || blob->size() > stash_budget_) return;
+        if (available_ram_bytes() < blob->size() + (1ull << 30)) return;
+        const std::vector<int32_t>& t = model_.state_tokens();
+        for (size_t i = 0; i < stash_.size();) { // superseded: an older copy of this conversation
+            const auto& o = stash_[i].tokens;
+            if (o.size() <= t.size() && std::equal(o.begin(), o.end(), t.begin())) {
+                stash_bytes_ -= stash_[i].blob.size();
+                stash_.erase(stash_.begin() + static_cast<ptrdiff_t>(i));
+            } else {
+                ++i;
+            }
+        }
+        stash_bytes_ += blob->size();
+        stash_.push_back({t, model_.state_checkpoint(), std::move(*blob)});
+        while (stash_bytes_ > stash_budget_ && !stash_.empty()) { // least recently used first
+            stash_bytes_ -= stash_.front().blob.size();
+            stash_.erase(stash_.begin());
+        }
+    }
+    void pick_conversation(const std::vector<int32_t>& prompt) {
+        if (stash_budget_ == 0 || model_.cuda_active()) return;
+        const std::vector<int32_t> ids = model_.cache_view(prompt); // with the ids of its images
+        const size_t live_n = model_.state_tokens().size();
+        const size_t live = model_.reusable_prefix(ids);
+        size_t best = 0, best_i = stash_.size();
+        for (size_t i = 0; i < stash_.size(); ++i) {
+            const size_t r = Qwen35Model::reusable_prefix(stash_[i].tokens, stash_[i].ckpt, model_.is_hybrid(), ids);
+            if (r > best) { best = r; best_i = i; }
+        }
+        // A different conversation (not the next turn of this one): the prompt leaves the cached tokens before
+        // the start of their last reply (the checkpoint), or, without one, shares less than half of them.
+        const std::vector<int32_t>& cached = model_.state_tokens();
+        size_t common = 0;
+        while (common < cached.size() && common < ids.size() && cached[common] == ids[common]) ++common;
+        const size_t ck = model_.state_checkpoint();
+        const bool unrelated = live_n > 0 && (ck > 0 ? common < ck : common * 2 < live_n);
+        if (best_i < stash_.size() && best > live + 4) { // a swap copies ~10-100 MB: cheaper than a few tokens
+            Stashed s = std::move(stash_[best_i]);
+            stash_.erase(stash_.begin() + static_cast<ptrdiff_t>(best_i));
+            stash_bytes_ -= s.blob.size();
+            if (unrelated) stash_live();
+            if (!model_.deserialize_state(s.blob, true)) model_.reset_state(); // then the prompt is simply read again
+        } else if (unrelated) {
+            stash_live();
+        }
+    }
+
+public:
+    bool can_see_images() const override { return !mmproj_path_.empty(); }
+
+    Result<VisionImage> encode_image(const std::string& bytes) override {
+        if (mmproj_path_.empty()) return ChatEngine::encode_image(bytes);
+        if (!vision_) {
+            auto v = std::make_unique<VisionEncoder>();
+            if (auto r = v->load(mmproj_path_); !r) return fail("vision projector " + narrow_name(mmproj_path_) + ": " + r.error().message);
+            if (v->out_dim() != model_.config().n_embd)
+                return fail("the vision projector " + narrow_name(mmproj_path_) + " belongs to a different model size");
+            v->set_max_pixels(image_max_pixels_);
+            vision_ = std::move(v);
+        }
+        const uint64_t key = XXH3_64bits(bytes.data(), bytes.size());
+        for (size_t i = 0; i < image_cache_.size(); ++i)
+            if (image_cache_[i].first == key) { // most recent last
+                auto hit = std::move(image_cache_[i]);
+                image_cache_.erase(image_cache_.begin() + static_cast<ptrdiff_t>(i));
+                image_cache_.push_back(std::move(hit));
+                VisionImage v = image_cache_.back().second;
+                v.encode_ms = 0.0;
+                return v;
+            }
+        auto r = vision_->encode_file(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), model_.pool());
+        if (!r) return r.error();
+        image_cache_.emplace_back(key, *r);
+        if (image_cache_.size() > 8) image_cache_.erase(image_cache_.begin());
+        return r;
+    }
+
+    Result<std::vector<int32_t>> place_images(const std::vector<int32_t>& ids, std::vector<VisionImage> imgs) override {
+        const std::vector<int32_t> pad = model_.tokenizer().encode("<|image_pad|>", true);
+        if (pad.size() != 1) return fail("this model's vocabulary has no image token");
+        std::vector<int32_t> out;
+        std::vector<Qwen35Model::ImageSpan> spans;
+        size_t k = 0;
+        for (int32_t t : ids) {
+            if (t != pad[0]) { out.push_back(t); continue; }
+            if (k == imgs.size()) return fail("the prompt has more image markers than images");
+            Qwen35Model::ImageSpan s;
+            s.pos = out.size();
+            s.gw = imgs[k].gw;
+            s.gh = imgs[k].gh;
+            s.hash = imgs[k].hash;
+            s.embd = std::move(imgs[k].embd);
+            out.insert(out.end(), size_t(s.gw) * s.gh, pad[0]);
+            spans.push_back(std::move(s));
+            ++k;
+        }
+        if (k != imgs.size()) return fail("the prompt has fewer image markers than images");
+        pending_images_ = std::move(spans);
+        return out;
+    }
+
+private:
+    void find_mmproj(const EngineOptions& o) {
+        mmproj_path_.clear();
+        image_max_pixels_ = o.image_max_pixels;
+        if (o.mmproj == "off" || o.mmproj.empty() || !model_.supports_images()) return;
+        namespace fs = std::filesystem;
+        if (o.mmproj != "auto") { mmproj_path_ = fs::path(std::u8string(o.mmproj.begin(), o.mmproj.end())).wstring(); return; }
+        // Model base name: the file name without the quantization suffix ("Qwen3.5-0.8B-Q8_0" -> "Qwen3.5-0.8B").
+        const std::wstring full = fs::path(o.model_path).stem().wstring();
+        std::string narrow;
+        for (wchar_t c : full) narrow.push_back(c < 128 ? static_cast<char>(c) : '?'); // the tags are ASCII
+        const std::string base = model_base_name(narrow);
+        std::wstring stem(base.begin(), base.end());
+        auto lower = [](std::wstring s) { for (auto& c : s) c = static_cast<wchar_t>(std::towlower(c)); return s; };
+        const std::wstring want = lower(stem);
+        std::error_code ec;
+        for (const fs::path& dir : {fs::path(o.model_path).parent_path(), fs::path(o.model_path).parent_path() / L"vision"}) {
+            for (const auto& de : fs::directory_iterator(dir, ec)) {
+                const std::wstring name = lower(de.path().filename().wstring());
+                if (name.starts_with(L"mmproj") && de.path().extension() == L".gguf") {
+                    // the base name must be followed by a separator, so "qwen3.5-2b" does not match "...-27b"
+                    const size_t at = name.find(want);
+                    if (at != std::wstring::npos && (at + want.size() == name.size() || name[at + want.size()] == L'-' ||
+                                                     name[at + want.size()] == L'.' || name[at + want.size()] == L'_')) {
+                        mmproj_path_ = de.path().wstring();
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
     Qwen35Model model_;
+    std::unique_ptr<VisionEncoder> vision_; // loaded on the first image
+    std::wstring mmproj_path_;
+    uint32_t image_max_pixels_ = 768 * 768;
+    std::vector<std::pair<uint64_t, VisionImage>> image_cache_;
+    std::vector<Qwen35Model::ImageSpan> pending_images_;
+    std::unique_ptr<Qwen35Model> draft_; // destroyed before model_, which only holds a pointer to it
+    std::wstring draft_path_;
+    std::vector<Stashed> stash_;
+    uint64_t stash_bytes_ = 0, stash_budget_ = 0;
     bool speculate_ = false;
     std::string desc_;
 };

@@ -17,6 +17,9 @@ struct ServeOptions {
     uint32_t      max_context = 4096;
     uint32_t      threads = 0;
     bool          speculate = false;
+    std::string   draft = "auto"; // draft model for speculative decoding: auto, off or a path
+    uint32_t      cache_ram_mb = 2048; // other conversations' caches kept in RAM (0 = off)
+    std::string   mmproj = "auto";     // vision projector for image input: auto, off or a path
     bool          open_browser = false;
     bool          allow_switch = true; // a request naming another model in the models folder loads it
     std::string   slot_save_path = "sessions"; // folder for saved conversations (POST /slots/0?action=save)

@@ -58,6 +58,7 @@ add_library(winfer_core STATIC
     src/tokenizer/tokenizer.cpp
     src/models/qwen3.cpp
     src/models/qwen35.cpp
+    src/models/vision.cpp
     src/models/inkling2.cpp
     src/models/looped_adapter.cpp
     src/speculative/suffix_decoder.cpp

@@ -18,10 +18,10 @@ The [Guide](GUIDE.md) explains every step in plain words, what to do if somethin
 
 | Command | What it does |
 |---|---|
-| `ramyainfer chat` | chat in the terminal (`--think low` to let it reason first, Ctrl+C stops an answer) |
-| `ramyainfer web` | chat in your browser, with llama.cpp's chat page built in (chat list, thinking control, skip reasoning, stop, edit, regenerate) |
+| `ramyainfer chat` | chat in the terminal (`--think low` to let it reason first, `/image photo.jpg` to show it a picture, Ctrl+C stops an answer) |
+| `ramyainfer web` | chat in your browser, with llama.cpp's chat page built in (chat list, pictures, thinking control, skip reasoning, stop, edit, regenerate) |
 | `ramyainfer serve` | OpenAI-compatible server for other apps: `http://127.0.0.1:8080/v1` (llama-server-style `reasoning_content`, `timings`, `/props`, `/tokenize`) |
-| `ramyainfer pull [name]` | list / download tested models |
+| `ramyainfer pull [name]` | list / download tested models (with their vision file), or any GGUF on Hugging Face: `pull unsloth/Qwen3.5-4B-GGUF:Q8_0` |
 | `ramyainfer run`, `bench`, `tokenize` | raw prompts, benchmarks, token ids |
 
 ---
@@ -51,8 +51,13 @@ Decode on MoE models larger than RAM depends on expert reads from the SSD and va
 - **Supported Architectures:** `qwen3`, `qwen35` (Gated DeltaNet hybrid, MTP, Prism Hadamard, tied/untied heads), `qwen3moe`, `qwen35moe`, `inkling2`, `inkling2_loop`.
 - **Chat, web UI and OpenAI server for every supported model (incl. Inkling 2 Mini):** `chat` (terminal), `web` (llama.cpp's prebuilt chat UI, MIT, embedded; our small page at `/lite`), `serve` (`/v1/chat/completions` and `/v1/completions` with streaming, `stop`, sampling, `reasoning_content`, live `timings`, skip-reasoning control, prompt-prefix reuse; llama-server-style `/props`, `/slots`, `/tokenize`, `/detokenize`, `/health`, `/v1/models`), plus Ollama's `/api/chat`, `/api/generate`, `/api/tags`, `/api/show` so Ollama apps work unchanged.
 - **JSON output and repetition control:** JSON Schema / `json_object` / GBNF grammars force valid structured output (also with thinking on); repeat, presence and frequency penalties and DRY; OpenAI-style `logprobs` with up to 20 alternatives per token. All keep speculative decoding lossless.
+- **Draft-model speculative decoding:** a small Qwen3.5 model drafts, the big one verifies a batch at once; output identical. Qwen3.5-9B: 7.6 -> 11.8 t/s in `run`, 1.15–1.5x in chat depending on the text. On by default in `chat`/`serve` where it pays off (`--draft auto`).
+- **Long conversations keep going:** chats longer than the context drop their oldest turns in large steps (system prompt and latest message kept, room left for the reply), so the cache keeps being re-used.
+- **Several conversations at once:** the server keeps other conversations' caches in RAM (`--cache-ram`, default 2 GB) and swaps the right one in per request, so interleaved chats from different apps or users each continue without re-reading.
 - **Save and resume conversations:** `/save` and `/load` in `chat`, llama-server's `POST /slots/0?action=save|restore|erase` on the server; restored conversations continue without re-reading. Multi-turn chats on Qwen3.5-family hybrids re-use the cached conversation even though the template re-writes the last answer (DeltaNet state snapshot).
 - **Model switching without restart:** a request naming another model in `models` (file name, `pull` name or Ollama `name:latest`) loads it in place of the current one; `/v1/models` and `/api/tags` list them all.
+- **Pictures (vision):** Qwen3.5 models answer questions about images with their Qwen3-VL projector (`mmproj`): `/image` in `chat`, the attach button in `web`, OpenAI `image_url` parts and Ollama `images` on the server. Our CPU vision encoder is faster than llama.cpp's (448x320 picture: 355 vs 475 ms; 768x768: 2.07 vs 2.53 s on 0.8B's projector); follow-up questions reuse the cache, and different pictures never share cache entries.
+- **Pull any model:** `ramyainfer pull <owner>/<repo>[:QUANT]` downloads any GGUF from Hugging Face (resumable), plus its vision file.
 - **Function calling (tools):** OpenAI and Ollama `tools`, streaming included; prompts match each model's chat template byte for byte (checked on Qwen3.5, Qwen3.6, Ternary Bonsai, Inkling 2). Qwen3.6 and Bonsai now get their own template rules (thinking on by default, Bonsai's reasoning-effort line).
 
 ---

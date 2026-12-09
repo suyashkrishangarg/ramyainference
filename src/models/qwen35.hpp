@@ -19,6 +19,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -45,6 +46,7 @@ struct Qwen35Config {
     uint32_t full_attn_interval = 4;
     uint32_t max_seq_model = 262144;
     float    rope_freq_base = 10000000.0f;
+    uint32_t rope_sections[4] = {0, 0, 0, 0}; // multi-axis (time, row, column) rotary sections, in frequency pairs
     float    rms_eps = 1e-6f;
     bool     tied_embeddings = false;
     bool     has_mtp = false;
@@ -177,6 +179,7 @@ struct Qwen35GenStats {
     uint64_t spec_verifications = 0;
     uint64_t spec_mtp_drafted = 0;
     uint64_t spec_suffix_drafted = 0;
+    uint64_t spec_model_drafted = 0;   // drafts from the --draft model
     size_t   reused_prompt_tokens = 0; // prompt prefix served from the previous request's state
 };
 
@@ -235,6 +238,31 @@ public:
     void reset_state();
     void reset_timing() { timing_ = Qwen35Timing{}; }
 
+    // Speculative decoding with a small draft model of the same family (same tokenizer): the draft proposes a
+    // few tokens, this model checks them in one batch and keeps the ones it would have produced itself, so the
+    // output is unchanged. Not owned; pass nullptr to stop using it. Fails if the vocabularies differ.
+    Result<void> set_draft_model(Qwen35Model* draft);
+    bool has_draft_model() const { return draft_ != nullptr; }
+
+    // Image input: the next generate() prompt carries image embeddings at these positions (the prompt holds the
+    // image-pad token there, one per embedding). Image tokens get (time, row, column) rotary positions and the
+    // text after an image continues from its largest one, as the Qwen3.5 multi-axis rotary scheme defines.
+    struct ImageSpan {
+        size_t pos = 0;            // first prompt position
+        uint32_t gw = 0, gh = 0;   // embedding grid (columns x rows); n = gw * gh positions
+        std::vector<float> embd;   // gw * gh * n_embd
+        uint64_t hash = 0;         // identifies the image, so a later prompt with the same image reuses the cache
+    };
+    Result<void> set_images(std::vector<ImageSpan> spans);
+    // The prompt as the cache records it: image positions carry ids derived from the image (see set_images), so a
+    // different picture at the same place never matches a cached one.
+    std::vector<int32_t> cache_view(const std::vector<int32_t>& prompt) const;
+    bool supports_images() const { return cfg_.rope_sections[0] + cfg_.rope_sections[1] + cfg_.rope_sections[2] > 0; }
+    bool cuda_active() const; // a CUDA decoder holds the model (KV and DeltaNet state live in VRAM)
+    // Draft side: the greedy continuation (up to k tokens) of ctx. Keeps its own cache between calls and
+    // rewinds it to the accepted tokens through a DeltaNet snapshot taken at the end of ctx.
+    Result<std::vector<int32_t>> draft_propose(const std::vector<int32_t>& ctx, size_t k);
+
     // Saves the conversation state (the tokens processed so far, their KV cache and the DeltaNet states) so a
     // later load_state() + generate() with a prompt that starts with those tokens continues without
     // recomputing them. The file is tied to this model (shape and file size). Not available while a CUDA
@@ -242,6 +270,17 @@ public:
     Result<size_t> save_state(const std::wstring& path) const;
     Result<size_t> load_state(const std::wstring& path);
     const std::vector<int32_t>& state_tokens() const { return state_tokens_; }
+    // The same state as an in-memory blob (the file format), for keeping several conversations at hand.
+    // allow_images: keep conversations that contain images (their tokens carry per-image ids). Only for blobs that
+    // stay in this process; files refuse them, as the pictures themselves are not saved.
+    Result<std::string> serialize_state(bool allow_images = false) const;
+    Result<size_t> deserialize_state(std::string_view blob, bool allow_images = false);
+    size_t state_checkpoint() const { return ckpt_pos_; }
+    bool is_hybrid() const { return n_recr_layers_ > 0; }
+    // How many tokens of `prompt` the current state (or a stored one) would serve without recomputing them.
+    size_t reusable_prefix(const std::vector<int32_t>& prompt) const;
+    static size_t reusable_prefix(const std::vector<int32_t>& cached, size_t ckpt_pos, bool hybrid,
+                                  const std::vector<int32_t>& prompt);
 
     // Evaluates [n_tokens] starting at trunk position pos0.
     // Populates logits() (if compute_logits == true) and saves last_hidden_state (and optionally all hidden states if capture_h).
@@ -373,6 +412,17 @@ private:
     std::vector<float> ckpt_s_, ckpt_conv_;
     size_t ckpt_pos_ = 0;
     bool recr_on_cpu() const;
+    // Second snapshot, used when this model drafts for a bigger one: the state at the end of the last context.
+    std::vector<float> spec_s_, spec_conv_;
+    size_t spec_pos_ = 0;
+    std::vector<ImageSpan> images_;  // images in the current prompt (see set_images)
+    int32_t image_pad_id_ = -1;      // <|image_pad|>
+    // Rotary position(s) of cache slot `slot`: false = text (one position in t), true = image (t, h, w).
+    bool rope_position(size_t slot, uint32_t& t, uint32_t& h, uint32_t& w) const;
+    Qwen35Model* draft_ = nullptr;
+    size_t draft_k_ = 4; // adapts to the acceptance rate
+    // Makes the cache hold exactly `ids` (reusing what it can) and computes the last token's logits.
+    Result<size_t> prefill_prompt(const std::vector<int32_t>& ids, bool use_mtp_spec, std::vector<float>* prompt_hs);
     std::vector<float> mtp_k_cache_; // optional or stored in k_cache_[16] directly!
     uint32_t mtp_kv_pos_ = 0;
 

@@ -320,6 +320,7 @@ int cmd_run(int argc, char** argv) {
     uint32_t max_ctx = 4096;
     bool profile = false;
     bool speculate = false;
+    std::string draft_path;
     bool use_mtp = true;
     uint32_t mtp_steps = 3;
     IsaTier max_isa = IsaTier::AVX10_2;
@@ -365,9 +366,10 @@ int cmd_run(int argc, char** argv) {
         else if (a == "--no-mtp") use_mtp = false;
         else if (a == "--profile") profile = true;
         else if (a == "--speculate") speculate = true;
+        else if ((a == "--draft" || a == "-md") && i + 1 < argc) draft_path = argv[++i];
     }
     if (model_path.empty()) {
-        std::fprintf(stderr, "Usage: ramyainfer run -m <model.packed|gguf> [-p prompt] [-n max_tok] [-t threads] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--gpu auto|cuda|vk|off] [--moe-cache-mb N] [--moe-spec] [--speculate] [--no-mtp] [--temp T --top-k K --top-p P --min-p M --seed S] [--profile]\n"
+        std::fprintf(stderr, "Usage: ramyainfer run -m <model.packed|gguf> [-p prompt] [-n max_tok] [-t threads] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--gpu auto|cuda|vk|off] [--moe-cache-mb N] [--moe-spec] [--speculate] [--draft MODEL] [--no-mtp] [--temp T --top-k K --top-p P --min-p M --seed S] [--profile]\n"
                      "Structured output: --grammar GBNF | --grammar-file F | --json-schema JSON | --json-schema-file F\n"
                      "Repetition control:\n%s", kSamplingFlagsHelp);
         return 1;
@@ -441,6 +443,21 @@ int cmd_run(int argc, char** argv) {
         Qwen35Model model;
         auto lr = model.load(wpath, rcfg);
         if (!lr) { std::fprintf(stderr, "Load failed: %s\n", lr.error().message.c_str()); return 1; }
+        Qwen35Model draft;
+        if (!draft_path.empty()) {
+            Qwen35RunConfig dcfg;
+            dcfg.max_context = max_ctx;
+            dcfg.threads = threads;
+            dcfg.max_isa = max_isa;
+            dcfg.use_mtp = false;
+            dcfg.gpu_mode = vk::GpuMode::Off;
+            if (auto dr = draft.load(utf8_to_wide(draft_path), dcfg); !dr) {
+                std::fprintf(stderr, "Draft model load failed: %s\n", dr.error().message.c_str()); return 1;
+            }
+            if (auto sr = model.set_draft_model(&draft); !sr) {
+                std::fprintf(stderr, "Draft model: %s\n", sr.error().message.c_str()); return 1;
+            }
+        }
         std::vector<int32_t> prompt_ids = model.tokenizer().encode(prompt, true);
         if (prompt_ids.empty()) { std::fprintf(stderr, "Empty prompt tokens\n"); return 1; }
         auto gr = model.generate(prompt_ids, static_cast<size_t>(n_predict), speculate, sampling,
@@ -461,7 +478,8 @@ int cmd_run(int argc, char** argv) {
             ls.active_mem_mode.c_str(), ls.pinned_layers, model.config().n_layer,
             ls.load_ms, ls.io_ms, ls.hot_bytes / (1024.0 * 1024.0), ls.mapped_bytes / (1024.0 * 1024.0),
             ls.used_ioring ? 1 : 0, ls.mtp_loaded ? 1 : 0,
-            model.pool().num_threads(), ls.gpu_info.c_str(), speculate ? "ON" : "OFF",
+            model.pool().num_threads(), ls.gpu_info.c_str(),
+            model.has_draft_model() ? (speculate ? "draft+suffix" : "draft") : (speculate ? "ON" : "OFF"),
             static_cast<unsigned long long>(gs.spec_accepted), static_cast<unsigned long long>(gs.spec_drafted),
             gs.prompt_tokens, gs.prefill_ms, gs.prefill_tps,
             gs.generated_tokens, gs.decode_ms, gs.decode_tps);
@@ -1364,13 +1382,14 @@ void print_usage() {
         "Everyday commands:\n"
         "  ramyainfer pull                  list models you can download\n"
         "  ramyainfer pull <name>           download one (example: ramyainfer pull qwen3.5-4b)\n"
+        "  ramyainfer pull <owner>/<repo>   any GGUF model on Hugging Face (example: unsloth/Qwen3.5-4B-GGUF:Q8_0)\n"
         "  ramyainfer chat                  chat in this window\n"
         "  ramyainfer web                   chat in your web browser\n"
         "  ramyainfer serve                 OpenAI-compatible server for other apps (http://127.0.0.1:8080/v1)\n"
         "  (add --help after any of these for options, e.g. ramyainfer chat --help)\n"
         "\n"
         "Tools:\n"
-        "  run -m <model> [-p prompt] [-n max_tok] [-t threads] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--gpu auto|cuda|vk|off] [--speculate] [--no-mtp] [--profile]\n"
+        "  run -m <model> [-p prompt] [-n max_tok] [-t threads] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--gpu auto|cuda|vk|off] [--speculate] [--draft MODEL] [--no-mtp] [--profile]\n"
         "  bench -m <model> [-p 512] [-n 128] [-r 3] [-d 0] [-t 0] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--gpu auto|cuda|vk|off] [--mtp] [--profile]\n"
         "  tokenize -m <model> -p <text>\n"
         "  pack [--inplace] <model.gguf> [out.packed]   |   unpack <model.packed> <out.gguf>\n"

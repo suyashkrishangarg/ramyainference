@@ -6,6 +6,7 @@
 //   ramyainfer chat / web           with no -m: use the model in ./models (or ask which one)
 
 #include <cstdint>
+#include <cctype>
 #include <string>
 #include <vector>
 
@@ -18,7 +19,28 @@ struct CatalogModel {
     double      size_gb;     // download size
     double      ram_gb;      // memory for a comfortable chat (smaller works for MoE models, more slowly)
     const char* about;
+    const char* mmproj = nullptr; // vision projector in the same repo (image input), or none
+    double      mmproj_gb = 0.0;
 };
+
+// "Qwen3.6-35B-A3B-UD-Q4_K_M" -> "Qwen3.6-35B-A3B": the file name without its quantization tags.
+inline std::string model_base_name(std::string stem) {
+    auto is_tag = [](std::string t) {
+        for (char& c : t) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        auto num_after = [&](const char* p) {
+            const size_t n = std::char_traits<char>::length(p);
+            return t.size() > n && t.compare(0, n, p) == 0 && std::isdigit(static_cast<unsigned char>(t[n]));
+        };
+        return num_after("Q") || num_after("IQ") || num_after("TQ") || num_after("PQ") || num_after("PTQ") ||
+               t == "F16" || t == "BF16" || t == "F32" || t == "UD" || t == "MTP" || t == "MXFP4" || t == "NVFP4" ||
+               t == "GGUF";
+    };
+    for (;;) {
+        const size_t d = stem.find_last_of('-');
+        if (d == std::string::npos || d == 0 || !is_tag(stem.substr(d + 1))) return stem;
+        stem.resize(d);
+    }
+}
 
 const std::vector<CatalogModel>& model_catalog();
 const CatalogModel* find_catalog_model(const std::string& name);
