@@ -468,11 +468,17 @@ bool test_hadamard_and_gdn_perm() {
 // bit-exact vs the scalar row-lane reference for all ISAs/M/threads, and close to a float reference.
 bool test_kquant_kernels() {
     std::printf("Test K: Q4_K/Q5_K/Q6_K panels (bijection, VNNI==AVX2==scalar bit-exact, vs float ref)...\n");
-    const wchar_t* path = model_file(L"Qwen3.5-0.8B-Q4_K_M.gguf");
-    if (!std::filesystem::exists(path)) {
-        std::printf("  SKIP (Qwen3.5-0.8B-Q4_K_M.gguf not found)\n");
+    // Original K-quant rows are needed, so the .packed model is unpacked to a temporary GGUF (deleted below).
+    const wchar_t* packed_path = model_file(L"Qwen3.5-0.8B-Q4_K_M.packed");
+    if (!std::filesystem::exists(packed_path)) {
+        std::printf("  SKIP (Qwen3.5-0.8B-Q4_K_M.packed not found)\n");
         return true;
     }
+    const std::wstring tmp_gguf = (std::filesystem::temp_directory_path() / "ri_testK_q4km.gguf").wstring();
+    struct TmpFile { std::wstring p; ~TmpFile() { std::error_code ec; std::filesystem::remove(p, ec); } } tmp_guard{tmp_gguf};
+    auto ur = unpack_to_gguf(packed_path, tmp_gguf);
+    CHECK(static_cast<bool>(ur), ur ? "" : ur.error().message.c_str());
+    const wchar_t* path = tmp_gguf.c_str();
     auto gf_r = GGUFFile::open(path);
     CHECK(static_cast<bool>(gf_r), "open Q4_K_M gguf");
     const GGUFFile& gf = *gf_r;
@@ -765,12 +771,14 @@ bool test_nvfp4_kernels() {
 
 bool test_inkling2_tokenizer() {
     std::printf("Test T: Inkling2 GPT4O + ignore_merges tokenizer parity vs llama-tokenize...\n");
-    const wchar_t* path = model_file(L"Inkling-2-Mini-UD-Q4_K_M.gguf");
+    const wchar_t* path = model_file(L"Inkling-2-Mini-UD-Q4_K_M.packed");
     if (!std::filesystem::exists(path)) {
-        std::printf("  SKIP (Inkling-2-Mini-UD-Q4_K_M.gguf not found)\n");
+        std::printf("  SKIP (Inkling-2-Mini-UD-Q4_K_M.packed not found)\n");
         return true;
     }
-    auto gf_r = GGUFFile::open(path);
+    auto pf_r = PackedFile::open(path); // the tokenizer comes from the GGUF header copy inside the .packed
+    CHECK(static_cast<bool>(pf_r), "open Inkling2 packed");
+    auto gf_r = GGUFFile::open(path, pf_r->footer.hdr_copy_off);
     CHECK(static_cast<bool>(gf_r), "open Inkling2 gguf");
     Tokenizer tok;
     auto lr = tok.load_from_gguf(*gf_r);

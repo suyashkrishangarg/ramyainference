@@ -22,18 +22,16 @@ namespace winfer {
 const std::vector<CatalogModel>& model_catalog() {
     // Every entry is a file this engine has been tested with (see README "Supported models").
     static const std::vector<CatalogModel> cat = {
-        {"qwen3-0.6b", "Qwen/Qwen3-0.6B-GGUF", "Qwen3-0.6B-Q8_0.gguf", 0.64, 2,
-         "tiny and very fast; good for a first try, simple answers"},
         {"qwen3.5-0.8b", "unsloth/Qwen3.5-0.8B-GGUF", "Qwen3.5-0.8B-Q8_0.gguf", 0.81, 2,
-         "tiny, newer family"},
+         "tiny and very fast; good for a first try, simple answers"},
+        {"qwen3.5-2b", "unsloth/Qwen3.5-2B-GGUF", "Qwen3.5-2B-Q8_0.gguf", 2.01, 4,
+         "small and fast; follows instructions and JSON formats well"},
         {"qwen3.5-4b", "unsloth/Qwen3.5-4B-GGUF", "Qwen3.5-4B-Q4_K_M.gguf", 2.74, 6,
          "good everyday assistant for 8 GB computers"},
-        {"qwen3-8b", "unsloth/Qwen3-8B-GGUF", "Qwen3-8B-Q4_K_M.gguf", 5.03, 8,
+        {"qwen3.5-9b", "unsloth/Qwen3.5-9B-GGUF", "Qwen3.5-9B-Q4_K_M.gguf", 5.68, 8,
          "smarter, needs 8 GB or more"},
         {"bonsai-27b", "prism-ml/Ternary-Bonsai-2.5-27B-GGUF", "Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf", 6.23, 10,
          "27B model squeezed to 1.6 bits; strong, slow on laptops"},
-        {"qwen3-30b-a3b", "unsloth/Qwen3-30B-A3B-GGUF", "Qwen3-30B-A3B-Q4_K_M.gguf", 18.56, 16,
-         "large mixture-of-experts; runs on 16 GB by streaming from disk"},
         {"inkling-2-mini", "unsloth/Inkling-2-Mini-GGUF", "Inkling-2-Mini-UD-Q4_K_M.gguf", 16.61, 16,
          "Inkling 2 Mini mixture-of-experts; runs on 16 GB by streaming from disk"},
         {"qwen3.6-35b-a3b", "unsloth/Qwen3.6-35B-A3B-GGUF", "Qwen3.6-35B-A3B-UD-Q4_K_M.gguf", 22.13, 16,
@@ -127,8 +125,8 @@ std::string choose_model_interactively(bool explain_if_none) {
         if (!explain_if_none) return {};
         std::fprintf(stderr,
             "\nNo model found yet. A model is the \"brain\" file; you download it once.\n"
-            "Get a small one (about 0.6 GB) by typing:\n\n"
-            "    ramyainfer pull qwen3-0.6b\n\n"
+            "Get a small one (about 0.8 GB) by typing:\n\n"
+            "    ramyainfer pull qwen3.5-0.8b\n\n"
             "or see all choices with:  ramyainfer pull\n\n");
         return {};
     }

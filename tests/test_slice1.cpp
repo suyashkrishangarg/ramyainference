@@ -311,35 +311,37 @@ int test_memory_governor() {
 }
 
 int test_real_qwen_pack_and_unpack() {
-    const std::wstring qwen_path = L"models/Qwen3-0.6B-Q8_0.gguf";
-    if (GetFileAttributesW(qwen_path.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        std::printf("[5] SKIP: models\\Qwen3-0.6B-Q8_0.gguf not found\n");
+    // Real-model round trip without keeping a .gguf on disk: packed -> GGUF -> packed -> GGUF, all byte-identical.
+    const std::wstring packed_path = L"models/Qwen3.5-0.8B-Q8_0.packed";
+    if (GetFileAttributesW(packed_path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        std::printf("[5] SKIP: models/Qwen3.5-0.8B-Q8_0.packed not found\n");
         return 0;
     }
+    const std::wstring gguf1 = L"models/_rt_test.gguf";
+    const std::wstring packed2 = L"models/_rt_test.packed";
+    const std::wstring gguf2 = L"models/_rt_test2.gguf";
 
-    auto gf = GGUFFile::open(qwen_path);
-    CHECK(gf.has_value(), "GGUFFile::open(Qwen3-0.6B-Q8_0.gguf)");
-    auto orig_sha = sha256_file(qwen_path);
-    CHECK(orig_sha.has_value(), "sha256_file(Qwen3-0.6B-Q8_0.gguf)");
+    auto u1 = unpack_to_gguf(packed_path, gguf1);
+    CHECK(u1.has_value(), u1 ? "ok" : u1.error().message.c_str());
+    auto sha1 = sha256_file(gguf1);
+    CHECK(sha1.has_value() && *sha1 == u1->source_sha256, "Unpacked GGUF SHA-256 != recorded source SHA-256");
+    auto gf = GGUFFile::open(gguf1);
+    CHECK(gf.has_value(), "GGUFFile::open(unpacked Qwen3.5-0.8B)");
+    std::printf("[5] Qwen3.5-0.8B-Q8_0: %llu tensors, %llu bytes, sha256=%s\n",
+                gf->tensor_count, gf->file_bytes, sha256_hex(*sha1).substr(0, 16).c_str());
 
-    std::printf("[5] Qwen3-0.6B-Q8_0: %llu tensors, %llu bytes, sha256=%s\n",
-                gf->tensor_count, gf->file_bytes, sha256_hex(*orig_sha).substr(0, 16).c_str());
-
-    const std::wstring packed_path = L"models/Qwen3-0.6B-Q8_0.packed";
-    const std::wstring unpacked_path = L"models/Qwen3-0.6B-Q8_0.roundtrip.gguf";
-
-    auto pst = pack_gguf_sidecar(qwen_path, packed_path);
+    auto pst = pack_gguf_sidecar(gguf1, packed2);
     CHECK(pst.has_value(), pst ? "ok" : pst.error().message.c_str());
-    CHECK(pst->source_sha256 == *orig_sha, "Sidecar pack SHA-256 mismatch");
+    CHECK(pst->source_sha256 == *sha1, "Sidecar pack SHA-256 mismatch");
+    auto u2 = unpack_to_gguf(packed2, gguf2);
+    CHECK(u2.has_value(), u2 ? "ok" : u2.error().message.c_str());
+    auto sha2 = sha256_file(gguf2);
+    CHECK(sha2.has_value() && *sha2 == *sha1, "Re-packed then unpacked GGUF SHA-256 != original!");
 
-    auto ust = unpack_to_gguf(packed_path, unpacked_path);
-    CHECK(ust.has_value(), ust ? "ok" : ust.error().message.c_str());
-    auto rt_sha = sha256_file(unpacked_path);
-    CHECK(rt_sha.has_value() && *rt_sha == *orig_sha, "Unpacked Qwen3 GGUF SHA-256 != original!");
-
-    DeleteFileW(unpacked_path.c_str());
-    // Keep models/Qwen3-0.6B-Q8_0.packed for Slice 1/2 usage and benchmark!
-    std::printf("    PASS: Sidecar .packed + byte-identical unpack verified on Qwen3-0.6B-Q8_0 (%u groups)\n",
+    DeleteFileW(gguf1.c_str());
+    DeleteFileW(packed2.c_str());
+    DeleteFileW(gguf2.c_str());
+    std::printf("    PASS: packed -> GGUF -> packed -> GGUF byte-identical on Qwen3.5-0.8B-Q8_0 (%u groups)\n",
                 pst->n_groups);
     return 0;
 }

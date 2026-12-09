@@ -3,6 +3,7 @@
 #include "core/types.hpp"
 #include "core/gguf.hpp"
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -25,6 +26,13 @@ public:
     int32_t im_end_id() const { return im_end_id_; }
     bool    add_bos_token() const { return add_bos_token_; }
     size_t  vocab_size() const { return id_to_token_.size(); }
+    bool    is_special(int32_t id) const {
+        return id >= 0 && size_t(id) < token_types_.size() && (token_types_[id] == 3 || token_types_[id] == 4);
+    }
+    // Per-token bytes (decode_token for every id) and the special-token mask, built once on first use; used
+    // by grammar-constrained sampling.
+    const std::vector<std::string>& token_bytes() const;
+    const std::vector<uint8_t>& special_mask() const;
 
 private:
     enum class PreFlavor { Qwen2, Gpt4o };
@@ -46,6 +54,11 @@ private:
     PreFlavor pre_flavor_ = PreFlavor::Qwen2;
     bool      ignore_merges_ = false;
     bool      add_bos_token_ = false;
+
+    mutable std::once_flag tables_once_;
+    mutable std::vector<std::string> token_bytes_;
+    mutable std::vector<uint8_t> special_mask_;
+    void build_tables() const;
 
     void init_byte_tables();
     std::vector<std::string> pretokenize(std::string_view text) const;

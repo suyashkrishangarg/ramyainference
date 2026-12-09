@@ -54,9 +54,10 @@ public:
         speculate_ = o.speculate;
         arch_ = arch;
         set_file_info(o.model_path, tmpl);
-        // Qwen3.5-style templates prefill "<think>\n" when thinking is on; Qwen3 lets the model open it.
-        style_ = (tmpl.find("enable_thinking is defined and enable_thinking is true") != std::string::npos)
-                     ? ChatStyle::Qwen35 : ChatStyle::Qwen3;
+        // Qwen3.5-family templates (Qwen3.5, Qwen3.6, Bonsai) prefill "<think>\n" when thinking is on; Qwen3
+        // lets the model open it. The template source has the prefill as the literal '<think>\n'.
+        style_ = (tmpl.find("'<think>\\n'") != std::string::npos) ? ChatStyle::Qwen35 : ChatStyle::Qwen3;
+        traits_ = detect_template_traits(style_, tmpl);
         char buf[256];
         std::snprintf(buf, sizeof(buf), "%s (%s, context %u) loaded in %.1f s",
                       narrow_name(o.model_path).c_str(), arch.c_str(), o.max_context, model_.load_stats().load_ms / 1000.0);
@@ -221,6 +222,24 @@ std::string assistant_opener(ChatStyle style, Reasoning reasoning) {
 
 } // namespace
 
+TemplateTraits detect_template_traits(ChatStyle style, const std::string& tmpl) {
+    auto has = [&](const char* s) { return tmpl.find(s) != std::string::npos; };
+    TemplateTraits t;
+    if (style == ChatStyle::Qwen35) {
+        // Qwen3.5 thinks only when asked ("enable_thinking is true"); Qwen3.6 / Bonsai unless told not to.
+        t.think_by_default = tmpl.empty() ? false : !has("enable_thinking is defined and enable_thinking is true");
+        t.xml_tool_calls = tmpl.empty() || has("<function=");
+    } else if (style == ChatStyle::Qwen3) {
+        t.think_by_default = true;
+        t.xml_tool_calls = has("<function=");
+    }
+    t.keep_thinking = has("preserve_thinking is undefined or preserve_thinking is true");
+    t.effort_instructions = has("Reasoning effort is set to xhigh");
+    t.json_scalar_args = has("args_value | string if args_value is string else args_value | tojson");
+    t.merge_system = has("merged_system");
+    return t;
+}
+
 std::string render_system(ChatStyle style, const std::string& system_text) {
     if (system_text.empty()) return {};
     if (style == ChatStyle::Inkling) return "<|message_system|><|content_text|>" + system_text + "<|end_message|>";
@@ -243,40 +262,287 @@ std::string assistant_turn_end(ChatStyle style) {
     return style == ChatStyle::Inkling ? "<|content_model_end_sampling|>" : "<|im_end|>\n";
 }
 
-std::string render_chat(ChatStyle style, const std::vector<ChatMessage>& msgs, Reasoning reasoning) {
+namespace {
+
+std::string trim_ws(const std::string& s) {
+    const size_t a = s.find_first_not_of(" \t\r\n");
+    if (a == std::string::npos) return {};
+    return s.substr(a, s.find_last_not_of(" \t\r\n") - a + 1);
+}
+
+// Python's json.dumps (the templates' `tojson`): ", " and ": " separators, non-ASCII kept.
+std::string py_json(const JsonValue& v) {
+    if (const JsonObject* o = v.as_object()) {
+        std::string s = "{";
+        for (const auto& [k, x] : *o) s += (s.size() > 1 ? ", \"" : "\"") + json_escape(k) + "\": " + py_json(x);
+        return s + "}";
+    }
+    if (const JsonArray* a = v.as_array()) {
+        std::string s = "[";
+        for (size_t i = 0; i < a->size(); ++i) s += (i ? ", " : "") + py_json((*a)[i]);
+        return s + "]";
+    }
+    return dump_json(v);
+}
+
+// Jinja's `value | string` on a parsed JSON value (Python's str()).
+std::string py_str(const JsonValue& v) {
+    if (const std::string* s = v.as_string()) return *s;
+    if (auto b = v.as_bool()) return *b ? "True" : "False";
+    if (v.is_null()) return "None";
+    return dump_json(v);
+}
+
+JsonObject args_object(const std::string& arguments) {
+    auto j = parse_json(arguments.empty() ? "{}" : arguments);
+    if (j && j->as_object()) return *j->as_object();
+    return {};
+}
+
+const char* const kQwen35ToolHelp =
+    "\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n"
+    "<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n"
+    "<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n"
+    "</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified "
+    "format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n"
+    "- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural "
+    "language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question "
+    "like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>";
+
+const char* const kQwen3ToolHelp =
+    "\n</tools>\n\nFor each function call, return a json object with function name and arguments within "
+    "<tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n"
+    "</tool_call><|im_end|>\n";
+
+bool is_system(const ChatMessage& m, const TemplateTraits& tr) {
+    return m.role == "system" || (tr.merge_system && m.role == "developer");
+}
+
+std::string render_chatml(ChatStyle style, const std::vector<ChatMessage>& msgs, Reasoning reasoning,
+                          const std::vector<JsonValue>& tools, const TemplateTraits& tr) {
+    const bool q35 = style == ChatStyle::Qwen35;
+    const bool xml = tr.xml_tool_calls;
     std::string p;
-    bool any_user = false;
-    for (size_t i = 0; i < msgs.size(); ++i) {
-        const ChatMessage& m = msgs[i];
-        const bool last = (i + 1 == msgs.size());
-        if (m.role == "system") {
-            p += render_system(style, m.content);
-        } else if (m.role == "assistant") {
-            if (style == ChatStyle::Inkling) {
-                if (!m.reasoning.empty()) p += "<|message_model|><|content_thinking|>" + m.reasoning + "<|end_message|>";
-                p += "<|message_model|><|content_text|>" + m.content + "<|end_message|><|content_model_end_sampling|>";
-            } else {
-                // Qwen templates drop earlier turns' thinking; keep an empty think block like the no-think path.
-                p += "<|im_start|>assistant\n" + m.content + "<|im_end|>\n";
-            }
-        } else { // user (and anything else)
-            if (last) {
-                p += render_user_turn(style, m.content, reasoning, !any_user);
-                return p;
-            }
-            if (style == ChatStyle::Inkling) {
-                if (!any_user) p += std::string("<|message_system|><|content_text|>Thinking effort level: ") + inkling_effort(reasoning) + "<|end_message|>";
-                p += "<|message_user|><|content_text|>" + m.content + "<|end_message|>";
-            } else {
-                p += "<|im_start|>user\n" + m.content + "<|im_end|>\n";
-            }
-            any_user = true;
+    // Leading system message(s): Qwen3.6 merges two (and drops system messages elsewhere).
+    size_t start = 0;
+    std::string sys_text;
+    if (!msgs.empty() && is_system(msgs[0], tr)) {
+        start = 1;
+        sys_text = q35 ? trim_ws(msgs[0].content) : msgs[0].content;
+        if (tr.merge_system && msgs.size() > 1 && is_system(msgs[1], tr)) {
+            sys_text += "\n" + trim_ws(msgs[1].content);
+            start = 2;
         }
     }
-    // Conversation does not end with a user message: still open an assistant reply.
-    if (style == ChatStyle::Inkling && !any_user)
-        p += std::string("<|message_system|><|content_text|>Thinking effort level: ") + inkling_effort(reasoning) + "<|end_message|>";
+    // Bonsai: a line about the reasoning effort opens the system prompt when thinking is on.
+    std::string instr;
+    if (tr.effort_instructions && reasoning != Reasoning::Off) {
+        if (reasoning == Reasoning::High)
+            instr = "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, "
+                    "consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.";
+        else if (reasoning == Reasoning::Low)
+            instr = "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion "
+                    "without unnecessary elaboration.";
+    }
+    if (!tools.empty()) {
+        p += "<|im_start|>system\n";
+        if (xml) {
+            if (!instr.empty()) p += instr + "\n\n";
+            p += "# Tools\n\nYou have access to the following functions:\n\n<tools>";
+            for (const JsonValue& t : tools) p += "\n" + py_json(t);
+            p += std::string("\n</tools>") + kQwen35ToolHelp;
+            if (!trim_ws(sys_text).empty()) p += "\n\n" + trim_ws(sys_text);
+            p += "<|im_end|>\n";
+        } else {
+            if (start) p += sys_text + "\n\n";
+            p += "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided "
+                 "with function signatures within <tools></tools> XML tags:\n<tools>";
+            for (const JsonValue& t : tools) p += "\n" + py_json(t);
+            p += kQwen3ToolHelp;
+        }
+    } else if (start) {
+        if (tr.effort_instructions) {
+            if (!sys_text.empty()) p += "<|im_start|>system\n" + (instr.empty() ? "" : instr + "\n\n") + sys_text + "<|im_end|>\n";
+            else if (!instr.empty()) p += "<|im_start|>system\n" + instr + "<|im_end|>\n";
+        } else if (!tr.merge_system || !sys_text.empty()) {
+            p += "<|im_start|>system\n" + sys_text + "<|im_end|>\n";
+        }
+    } else if (!instr.empty()) {
+        p += "<|im_start|>system\n" + instr + "<|im_end|>\n";
+    }
+    // The last real user message (tool results are sent as user turns): assistant turns after it keep their
+    // thinking, as the templates do for multi-step tool use.
+    size_t last_query = msgs.size();
+    for (size_t i = msgs.size(); i-- > 0;) {
+        if (msgs[i].role != "user") continue;
+        const std::string c = trim_ws(msgs[i].content);
+        if (!(c.starts_with("<tool_response>") && c.ends_with("</tool_response>"))) { last_query = i; break; }
+    }
+    for (size_t i = start; i < msgs.size(); ++i) {
+        const ChatMessage& m = msgs[i];
+        const bool last = i + 1 == msgs.size();
+        if (is_system(m, tr)) {
+            if (!tr.merge_system) p += render_system(style, q35 ? trim_ws(m.content) : m.content);
+        } else if (m.role == "assistant") {
+            const std::string content = q35 ? trim_ws(m.content) : m.content;
+            const bool after = last_query < msgs.size() && i > last_query;
+            if (tr.keep_thinking || (after && (q35 || last || !m.reasoning.empty()))) {
+                std::string r = trim_ws(m.reasoning);
+                std::string c = content;
+                if (!q35) c.erase(0, c.find_first_not_of('\n') == std::string::npos ? c.size() : c.find_first_not_of('\n'));
+                p += "<|im_start|>assistant\n<think>\n" + r + "\n</think>\n\n" + c;
+            } else {
+                p += "<|im_start|>assistant\n" + content;
+            }
+            for (size_t k = 0; k < m.tool_calls.size(); ++k) {
+                const ToolCall& tc = m.tool_calls[k];
+                if (xml) {
+                    p += k > 0 ? "\n<tool_call>\n<function=" : (trim_ws(content).empty() ? "<tool_call>\n<function=" : "\n\n<tool_call>\n<function=");
+                    p += tc.name + ">\n";
+                    for (const auto& [key, v] : args_object(tc.arguments)) {
+                        const bool as_json = v.is_object() || v.is_array() || (tr.json_scalar_args && !v.is_string());
+                        p += "<parameter=" + key + ">\n" + (as_json ? py_json(v) : py_str(v)) + "\n</parameter>\n";
+                    }
+                    p += "</function>\n</tool_call>";
+                } else {
+                    if (k > 0 || !content.empty()) p += "\n";
+                    p += "<tool_call>\n{\"name\": \"" + tc.name + "\", \"arguments\": " + py_json(JsonValue{args_object(tc.arguments)}) +
+                         "}\n</tool_call>";
+                }
+            }
+            p += "<|im_end|>\n";
+        } else if (m.role == "tool") {
+            if (i == 0 || msgs[i - 1].role != "tool") p += "<|im_start|>user";
+            p += "\n<tool_response>\n" + m.content + "\n</tool_response>";
+            if (last || msgs[i + 1].role != "tool") p += "<|im_end|>\n";
+        } else { // user (and anything else)
+            p += "<|im_start|>user\n" + m.content + "<|im_end|>\n";
+        }
+    }
     return p + assistant_opener(style, reasoning);
+}
+
+std::string render_inkling(const std::vector<ChatMessage>& msgs, Reasoning reasoning, const std::vector<JsonValue>& tools) {
+    std::string p;
+    if (!tools.empty()) {
+        // Sorted keys, compact separators (std::map keeps keys sorted, dump_json is compact).
+        JsonArray specs;
+        for (const JsonValue& t : tools) {
+            const JsonValue* fn = t.get("function") ? t.get("function") : &t;
+            JsonObject s;
+            const JsonValue* d = fn->get("description");
+            s["description"] = d && d->as_string() ? *d : JsonValue{std::string()};
+            s["name"] = fn->get("name") ? *fn->get("name") : JsonValue{std::string()};
+            const JsonValue* par = fn->get("parameters");
+            s["parameters"] = par && par->as_object() && !par->as_object()->empty() ? *par : JsonValue{JsonObject{}};
+            const JsonValue* ty = t.get("type");
+            s["type"] = ty && ty->as_string() && !ty->as_string()->empty() ? *ty : JsonValue{std::string("function")};
+            specs.push_back(JsonValue{s});
+        }
+        p += "<|message_system|>tool_declare<|content_xml|>" + dump_json(JsonValue{specs}) + "<|end_message|>";
+    }
+    const std::string effort = std::string("<|message_system|><|content_text|>Thinking effort level: ") +
+                               inkling_effort(reasoning) + "<|end_message|>";
+    bool effort_done = false;
+    for (size_t i = 0; i < msgs.size(); ++i) {
+        const ChatMessage& m = msgs[i];
+        if (!effort_done && m.role != "system") { p += effort; effort_done = true; }
+        if (m.role == "system") {
+            p += render_system(ChatStyle::Inkling, m.content);
+        } else if (m.role == "assistant") {
+            if (!m.reasoning.empty()) p += "<|message_model|><|content_thinking|>" + m.reasoning + "<|end_message|>";
+            if (!m.content.empty() || (m.tool_calls.empty() && m.reasoning.empty()))
+                p += "<|message_model|><|content_text|>" + m.content + "<|end_message|>";
+            for (const ToolCall& tc : m.tool_calls) {
+                std::string args;
+                for (const auto& [key, v] : args_object(tc.arguments))
+                    args += (args.empty() ? "\"" : ",\"") + json_escape(key) + "\":" + dump_json(v);
+                p += "<|message_model|>" + tc.name + "<|content_invoke_tool_json|>{\"name\":\"" + json_escape(tc.name) +
+                     "\",\"args\":{" + args + "}}<|end_message|>";
+            }
+            p += "<|content_model_end_sampling|>";
+        } else if (m.role == "tool") {
+            std::string name = m.name;
+            for (size_t j = 0; name.empty() && j < i; ++j)
+                for (const ToolCall& tc : msgs[j].tool_calls)
+                    if (!m.tool_call_id.empty() && tc.id == m.tool_call_id) name = tc.name;
+            p += "<|message_tool|>" + name + "<|content_text|>" + m.content + "<|end_message|>";
+        } else {
+            p += "<|message_user|><|content_text|>" + m.content + "<|end_message|>";
+        }
+    }
+    if (!effort_done) p += effort;
+    return p + assistant_opener(ChatStyle::Inkling, reasoning);
+}
+
+} // namespace
+
+std::string render_chat(ChatStyle style, const std::vector<ChatMessage>& msgs, Reasoning reasoning,
+                        const std::vector<JsonValue>& tools, const TemplateTraits* traits) {
+    if (style == ChatStyle::Inkling) return render_inkling(msgs, reasoning, tools);
+    const TemplateTraits def = detect_template_traits(style, {});
+    return render_chatml(style, msgs, reasoning, tools, traits ? *traits : def);
+}
+
+Result<ToolCall> parse_tool_call(ChatStyle style, const std::string& name_hint, const std::string& body,
+                                 const std::vector<JsonValue>& tools) {
+    ToolCall tc;
+    const std::string b = trim_ws(body);
+    if (style == ChatStyle::Inkling || b.starts_with("{")) {
+        auto j = parse_json(b);
+        if (!j || !j->as_object()) return fail("tool call is not a JSON object: " + b.substr(0, 200));
+        const JsonValue* n = j->get("name");
+        tc.name = n && n->as_string() ? *n->as_string() : name_hint;
+        const JsonValue* a = j->get("arguments") ? j->get("arguments") : j->get("args");
+        if (a && a->as_string()) tc.arguments = *a->as_string(); // already JSON text
+        else tc.arguments = a && a->as_object() ? dump_json(*a) : "{}";
+        if (tc.name.empty()) return fail("tool call without a function name");
+        return tc;
+    }
+    // <function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n...</function>
+    const size_t f = b.find("<function=");
+    if (f == std::string::npos) return fail("tool call without <function=...>: " + b.substr(0, 200));
+    const size_t fe = b.find('>', f);
+    if (fe == std::string::npos) return fail("unterminated <function=...>");
+    tc.name = trim_ws(b.substr(f + 10, fe - f - 10));
+    const JsonValue* props = nullptr;
+    for (const JsonValue& t : tools) {
+        const JsonValue* fn = t.get("function") ? t.get("function") : &t;
+        const JsonValue* n = fn->get("name");
+        if (n && n->as_string() && *n->as_string() == tc.name) {
+            if (const JsonValue* par = fn->get("parameters")) props = par->get("properties");
+        }
+    }
+    JsonObject args;
+    size_t pos = fe + 1;
+    for (;;) {
+        const size_t ps = b.find("<parameter=", pos);
+        if (ps == std::string::npos) break;
+        const size_t pe = b.find('>', ps);
+        if (pe == std::string::npos) break;
+        const std::string key = trim_ws(b.substr(ps + 11, pe - ps - 11));
+        size_t vs = pe + 1;
+        size_t ve = b.find("</parameter>", vs);
+        const size_t next = b.find("<parameter=", vs);
+        if (ve == std::string::npos || (next != std::string::npos && next < ve)) ve = next != std::string::npos ? next : b.find("</function>", vs);
+        if (ve == std::string::npos) ve = b.size();
+        std::string v = b.substr(vs, ve - vs);
+        if (v.starts_with("\n")) v.erase(0, 1);
+        if (v.ends_with("\n")) v.pop_back();
+        pos = ve;
+        // The schema says how to read the value: strings verbatim, anything else as JSON (falling back to text).
+        std::string type;
+        if (props) if (const JsonValue* pr = props->get(key)) if (const JsonValue* ty = pr->get("type"); ty && ty->as_string()) type = *ty->as_string();
+        JsonValue val{v};
+        if (type != "string") {
+            if (auto j = parse_json(v)) val = *j;
+            else if (type == "boolean" && (v == "True" || v == "False")) val = JsonValue{v == "True"};
+        }
+        args[key] = val;
+    }
+    tc.arguments = dump_json(JsonValue{args});
+    if (tc.name.empty()) return fail("tool call without a function name");
+    return tc;
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -310,13 +576,32 @@ ReplyParser::Delta ReplyParser::feed(const Tokenizer& tok, int32_t id) {
     Delta d;
     const std::string piece = tok.decode_token(id);
     if (style_ == ChatStyle::Inkling) {
-        if (piece == "<|content_thinking|>") { thinking_ = true; return d; }
-        if (piece == "<|content_text|>") { thinking_ = false; return d; }
+        // A tool call: <|message_model|>NAME<|content_invoke_tool_json|>{"name":..,"args":{..}}<|end_message|>
+        if (piece == "<|message_model|>") { header_ = true; tool_name_.clear(); return d; }
+        if (piece == "<|content_invoke_tool_json|>") { header_ = false; tool_ = true; tool_buf_.clear(); return d; }
+        if (piece == "<|end_message|>") {
+            if (tool_) d.calls.push_back({tool_name_, tool_buf_});
+            tool_ = false;
+            tool_buf_.clear();
+            return d;
+        }
+        if (piece == "<|content_thinking|>") { header_ = false; thinking_ = true; return d; }
+        if (piece == "<|content_text|>") { header_ = false; thinking_ = false; return d; }
         if (piece.size() > 4 && piece.starts_with("<|") && piece.ends_with("|>")) return d; // role / end markers
+        if (header_) { tool_name_ += piece; return d; }
+        if (tool_) { tool_buf_ += piece; return d; }
     } else {
         if (piece == "<think>") { thinking_ = true; return d; }
         if (piece == "</think>") { thinking_ = false; strip_lead_ = true; return d; }
         if (piece == "<|im_start|>" || piece == "<|im_end|>" || piece == "<|endoftext|>") return d;
+        if (piece == "<tool_call>" && !thinking_) { tool_ = true; tool_buf_.clear(); return d; }
+        if (piece == "</tool_call>" && tool_) {
+            d.calls.push_back({std::string(), tool_buf_});
+            tool_ = false;
+            tool_buf_.clear();
+            return d;
+        }
+        if (tool_) { tool_buf_ += piece; return d; }
     }
     auto strip_newlines = [](std::string& s, bool& strip) {
         if (!strip) return;
@@ -339,6 +624,9 @@ ReplyParser::Delta ReplyParser::feed(const Tokenizer& tok, int32_t id) {
 
 ReplyParser::Delta ReplyParser::flush() {
     Delta d;
+    if (tool_ && !trim_ws(tool_buf_).empty()) d.calls.push_back({tool_name_, tool_buf_}); // ended without its close tag
+    tool_ = header_ = false;
+    tool_buf_.clear();
     d.thinking.swap(pend_think_);
     d.content.swap(pend_text_);
     return d;

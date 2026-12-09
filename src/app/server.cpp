@@ -26,6 +26,7 @@
 #include "app/model_store.hpp"
 #include "app/ui_assets.hpp"
 #include "core/json_min.hpp"
+#include "core/grammar.hpp"
 #include "core/sampling.hpp"
 #include "platform/os.hpp"
 
@@ -35,7 +36,9 @@
 #include <shellapi.h>
 #else
 #include <arpa/inet.h>
+#include <cctype>
 #include <cerrno>
+#include <cmath>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -54,6 +57,7 @@ inline int WSAGetLastError() { return errno; }
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -245,30 +249,102 @@ const char* reasoning_close(ChatStyle style) {
     return style == ChatStyle::Inkling ? "<|end_message|><|message_model|><|content_text|>" : "\n</think>\n\n";
 }
 
+// Structured output: llama-server's "grammar" (GBNF) and "json_schema", OpenAI's response_format
+// (json_object / json_schema), Ollama's "format" ("json" or a schema). Empty = unconstrained.
+Result<std::string> request_grammar(const JsonValue& body) {
+    if (const JsonValue* g = body.get("grammar"); g && g->as_string() && !g->as_string()->empty()) return *g->as_string();
+    if (const JsonValue* js = body.get("json_schema"); js && js->as_object()) return json_schema_to_gbnf(dump_json(*js));
+    if (const JsonValue* f = body.get("format")) {
+        if (f->as_string() && *f->as_string() == "json") return json_object_gbnf();
+        if (f->as_object()) return json_schema_to_gbnf(dump_json(*f));
+    }
+    if (const JsonValue* rf = body.get("response_format"); rf && rf->as_object()) {
+        const std::string type = get_str(*rf, "type");
+        if (type == "json_object") {
+            if (const JsonValue* sc = rf->get("schema"); sc && sc->as_object()) return json_schema_to_gbnf(dump_json(*sc));
+            return json_object_gbnf();
+        }
+        if (type == "json_schema") {
+            const JsonValue* js = rf->get("json_schema");
+            const JsonValue* sc = js ? js->get("schema") : rf->get("schema");
+            if (!sc) return fail("response_format json_schema needs json_schema.schema");
+            return json_schema_to_gbnf(dump_json(*sc));
+        }
+        if (!type.empty() && type != "text") return fail("unsupported response_format type '" + type + "'");
+    }
+    return std::string();
+}
+
 // Thinking requested by the client; otherwise what the model's own template does by default.
-Reasoning request_reasoning(const JsonValue& body, ChatStyle style) {
-    Reasoning r = (style == ChatStyle::Qwen35) ? Reasoning::Off
-                : (style == ChatStyle::Inkling) ? Reasoning::High : Reasoning::Low;
+Reasoning request_reasoning(const JsonValue& body, ChatStyle style, const TemplateTraits& tr) {
+    // "Thinking on" without a level: Bonsai's template means its xhigh effort, the others have one level.
+    const Reasoning on = tr.effort_instructions ? Reasoning::High : Reasoning::Low;
+    Reasoning r = (style == ChatStyle::Inkling) ? Reasoning::High : tr.think_by_default ? on : Reasoning::Off;
     if (const JsonValue* kw = body.get("chat_template_kwargs")) {
         if (const JsonValue* et = kw->get("enable_thinking"); et && et->as_bool())
-            r = *et->as_bool() ? (r == Reasoning::Off ? Reasoning::Low : r) : Reasoning::Off;
+            r = *et->as_bool() ? (r == Reasoning::Off ? on : r) : Reasoning::Off;
         if (const JsonValue* re = kw->get("reasoning_effort"); re && re->as_string()) {
             Reasoning x;
             if (parse_reasoning(*re->as_string(), x)) r = x;
         }
     }
     if (const JsonValue* et = body.get("enable_thinking"); et && et->as_bool())
-        r = *et->as_bool() ? (r == Reasoning::Off ? Reasoning::Low : r) : Reasoning::Off;
+        r = *et->as_bool() ? (r == Reasoning::Off ? on : r) : Reasoning::Off;
     const std::string eff = get_str(body, "reasoning_effort");
     if (eff == "minimal") r = Reasoning::Low;
     else if (!eff.empty()) { Reasoning x; if (parse_reasoning(eff, x)) r = x; }
     return r;
 }
 
-void handle_generate(SOCKET s, ServerState& st, const HttpRequest& req, bool chat) {
-    auto jr = parse_json(req.body);
-    if (!jr) { send_error(s, 400, "Bad Request", "invalid JSON body"); return; }
-    const JsonValue& body = *jr;
+// Output format of a generation request. The Ollama endpoints are translated into the OpenAI request shape
+// (see ollama_to_openai) and differ only in how the reply is written: NDJSON lines with Ollama's fields.
+enum class Api { OpenAI, OllamaChat, OllamaGenerate };
+
+// ISO-8601 UTC time with microseconds, as Ollama writes created_at.
+std::string iso_now() {
+    const auto now = std::chrono::system_clock::now();
+    const std::time_t t = std::chrono::system_clock::to_time_t(now);
+    const long long us = std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count() % 1000000;
+    std::tm g{};
+#ifdef _WIN32
+    gmtime_s(&g, &t);
+#else
+    gmtime_r(&t, &g);
+#endif
+    char b[64];
+    std::snprintf(b, sizeof(b), "%04d-%02d-%02dT%02d:%02d:%02d.%06lldZ", g.tm_year + 1900, g.tm_mon + 1, g.tm_mday,
+                  g.tm_hour, g.tm_min, g.tm_sec, us);
+    return b;
+}
+
+// A token's text can be part of a UTF-8 character; JSON strings must be valid UTF-8, so invalid or cut
+// sequences become U+FFFD (the exact bytes are reported separately in "bytes").
+std::string utf8_lossy(const std::string& in) {
+    std::string out;
+    size_t i = 0;
+    while (i < in.size()) {
+        const unsigned char c = static_cast<unsigned char>(in[i]);
+        size_t len = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : (c >> 3) == 30 ? 4 : 0;
+        bool ok = len > 0 && i + len <= in.size();
+        for (size_t k = 1; ok && k < len; ++k) ok = (static_cast<unsigned char>(in[i + k]) & 0xC0) == 0x80;
+        if (ok) { out.append(in, i, len); i += len; }
+        else { out += "\xEF\xBF\xBD"; ++i; }
+    }
+    return out;
+}
+
+void send_ollama_error(SOCKET s, int code, const char* status, const std::string& msg) {
+    send_response(s, code, status, "{\"error\":\"" + json_escape(msg) + "\"}");
+}
+
+// template_only: llama-server's /apply-template, which returns the prompt a chat request renders to.
+void handle_generate(SOCKET s, ServerState& st, const JsonValue& body, bool chat, Api api = Api::OpenAI,
+                     bool template_only = false) {
+    const bool ollama = api != Api::OpenAI;
+    auto send_error = [&](SOCKET so, int code, const char* status, const std::string& msg) {
+        if (ollama) send_ollama_error(so, code, status, msg);
+        else winfer::send_error(so, code, status, msg);
+    };
     std::lock_guard<std::mutex> lock(st.engine_mu);
     struct BusyFlag {
         std::atomic<bool>& b;
@@ -281,6 +357,19 @@ void handle_generate(SOCKET s, ServerState& st, const HttpRequest& req, bool cha
 
     std::string prompt;
     Reasoning reasoning = Reasoning::Off;
+    // Function calling: OpenAI "tools" (also Ollama's). tool_choice "none" leaves them out of the prompt.
+    std::vector<JsonValue> tools;
+    if (const JsonValue* tv = body.get("tools"); tv && tv->as_array() && get_str(body, "tool_choice") != "none") {
+        for (const JsonValue& t : *tv->as_array()) {
+            const JsonValue* fn = t.get("function") ? t.get("function") : &t;
+            const JsonValue* n = fn->get("name");
+            if (!n || !n->as_string() || n->as_string()->empty()) {
+                send_error(s, 400, "Bad Request", "every tool needs a function name");
+                return;
+            }
+            tools.push_back(t);
+        }
+    }
     if (chat) {
         const JsonValue* msgs = body.get("messages");
         if (!msgs || !msgs->as_array() || msgs->as_array()->empty()) {
@@ -293,10 +382,28 @@ void handle_generate(SOCKET s, ServerState& st, const HttpRequest& req, bool cha
             x.role = get_str(m, "role", "user");
             x.content = content_text(m, "content");
             x.reasoning = content_text(m, "reasoning_content");
+            x.name = get_str(m, "name", get_str(m, "tool_name"));
+            x.tool_call_id = get_str(m, "tool_call_id");
+            if (const JsonValue* tcs = m.get("tool_calls"); tcs && tcs->as_array()) {
+                for (const JsonValue& c : *tcs->as_array()) {
+                    const JsonValue* fn = c.get("function") ? c.get("function") : &c;
+                    ToolCall tc;
+                    tc.id = get_str(c, "id");
+                    tc.name = get_str(*fn, "name");
+                    // OpenAI sends the arguments as JSON text, Ollama as an object.
+                    if (const JsonValue* a = fn->get("arguments"))
+                        tc.arguments = a->as_string() ? *a->as_string() : dump_json(*a);
+                    x.tool_calls.push_back(std::move(tc));
+                }
+            }
             cm.push_back(std::move(x));
         }
-        reasoning = request_reasoning(body, style);
-        prompt = render_chat(style, cm, reasoning);
+        reasoning = request_reasoning(body, style, engine.template_traits());
+        prompt = render_chat(style, cm, reasoning, tools, &engine.template_traits());
+        if (template_only) {
+            send_response(s, 200, "OK", "{\"prompt\":\"" + json_escape(prompt) + "\"}");
+            return;
+        }
     } else {
         prompt = get_str(body, "prompt");
         if (prompt.empty()) { send_error(s, 400, "Bad Request", "'prompt' must be a non-empty string"); return; }
@@ -309,6 +416,50 @@ void handle_generate(SOCKET s, ServerState& st, const HttpRequest& req, bool cha
     sp.min_p = static_cast<float>(get_num(body, "min_p", chat ? 0.0 : 0.05));
     sp.seed = has_num(body, "seed") ? static_cast<uint64_t>(get_num(body, "seed", 0))
                                     : static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+    // Repetition control (llama-server / OpenAI names; llama.cpp's web page sends these from its settings).
+    sp.repeat_penalty = static_cast<float>(get_num(body, "repeat_penalty", 1.0));
+    sp.repeat_last_n = static_cast<int32_t>(get_num(body, "repeat_last_n", get_num(body, "penalty_last_n", 64)));
+    sp.presence_penalty = static_cast<float>(get_num(body, "presence_penalty", 0.0));
+    sp.frequency_penalty = static_cast<float>(get_num(body, "frequency_penalty", 0.0));
+    sp.dry_multiplier = static_cast<float>(get_num(body, "dry_multiplier", 0.0));
+    sp.dry_base = static_cast<float>(get_num(body, "dry_base", 1.75));
+    sp.dry_allowed_length = static_cast<int32_t>(get_num(body, "dry_allowed_length", 2));
+    sp.dry_penalty_last_n = static_cast<int32_t>(get_num(body, "dry_penalty_last_n", -1));
+    if (const JsonValue* br = body.get("dry_sequence_breakers")) {
+        if (const JsonArray* a = br->as_array()) {
+            for (const JsonValue& v : *a) if (v.as_string()) sp.dry_sequence_breakers.push_back(*v.as_string());
+            if (sp.dry_sequence_breakers.empty()) sp.dry_sequence_breakers = {std::string()}; // [] = no breakers
+        }
+    }
+    {
+        auto gbnf = request_grammar(body);
+        if (!gbnf) { send_error(s, 400, "Bad Request", gbnf.error().message); return; }
+        if (!gbnf->empty()) {
+            auto g = parse_gbnf(*gbnf);
+            if (!g) { send_error(s, 400, "Bad Request", g.error().message); return; }
+            sp.grammar = *g;
+            // While the model thinks, output is free; the grammar starts with the answer.
+            if (chat && reasoning != Reasoning::Off)
+                sp.grammar_trigger = tok.encode(style == ChatStyle::Inkling ? "<|content_text|>" : "</think>", true);
+        }
+    }
+    // Log-probabilities: chat "logprobs": true + "top_logprobs": n (OpenAI, Ollama); completions "logprobs": n
+    // (OpenAI legacy); "n_probs": n (llama-server). At most 20 alternatives, like OpenAI.
+    int lp_top = -1;
+    if (const JsonValue* lp = body.get("logprobs")) {
+        if (auto b = lp->as_bool()) { if (*b) lp_top = static_cast<int>(get_num(body, "top_logprobs", 0)); }
+        else if (auto n = lp->as_int()) lp_top = static_cast<int>(*n);
+    }
+    if (lp_top < 0 && get_num(body, "n_probs", 0) > 0) lp_top = static_cast<int>(get_num(body, "n_probs", 0));
+    if (lp_top > 20) { send_error(s, 400, "Bad Request", "top_logprobs must be at most 20"); return; }
+    std::vector<TokenLogprob> lp_all;    // filled by the sampler, one entry per generated position
+    std::vector<TokenLogprob> lp_answer; // the entries of the answer's tokens (thinking left out), in order
+    size_t lp_sent = 0;                  // entries of lp_answer already sent
+    size_t lp_text_off = 0;              // completions: text offset of the next token
+    if (lp_top >= 0) {
+        sp.logprobs_out = &lp_all;
+        sp.logprobs_top = static_cast<uint32_t>(lp_top);
+    }
     const bool stream = get_bool(body, "stream", false);
     const bool per_token_timings = get_bool(body, "timings_per_token", false); // llama-server extensions
     const bool return_progress = get_bool(body, "return_progress", false);
@@ -334,11 +485,27 @@ void handle_generate(SOCKET s, ServerState& st, const HttpRequest& req, bool cha
     size_t emitted = 0;      // bytes of `text` already streamed
     bool stopped_by_string = false;
     bool client_gone = false;
+    std::vector<ToolCall> calls; // tool calls the model made
 
     if (stream) {
-        send_all(s, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n"
-                    "Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n");
+        send_all(s, std::string("HTTP/1.1 200 OK\r\nContent-Type: ") +
+                        (ollama ? "application/x-ndjson" : "text/event-stream") +
+                        "\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n");
     }
+    // One Ollama NDJSON object (message for /api/chat, response for /api/generate) without its closing brace.
+    auto ollama_obj = [&](const std::string& content, const std::string& think, bool done, const std::string& tool_calls = {}) {
+        std::string j = "{\"model\":\"" + json_escape(st.model_id) + "\",\"created_at\":\"" + iso_now() + "\",";
+        if (api == Api::OllamaChat) {
+            j += "\"message\":{\"role\":\"assistant\",\"content\":\"" + json_escape(content) + "\"";
+            if (!think.empty()) j += ",\"thinking\":\"" + json_escape(think) + "\"";
+            if (!tool_calls.empty()) j += ",\"tool_calls\":" + tool_calls;
+            j += "},";
+        } else {
+            j += "\"response\":\"" + json_escape(content) + "\",";
+            if (!think.empty()) j += "\"thinking\":\"" + json_escape(think) + "\",";
+        }
+        return j + "\"done\":" + (done ? "true" : "false");
+    };
     auto chunk_head = [&] {
         return "{\"id\":\"" + id + "\",\"object\":\"" + (chat ? "chat.completion.chunk" : "text_completion") +
                "\",\"created\":" + std::to_string(created) + ",\"model\":\"" + json_escape(st.model_id) + "\",\"choices\":[{\"index\":0,";
@@ -362,7 +529,80 @@ void handle_generate(SOCKET s, ServerState& st, const HttpRequest& req, bool cha
                       d_ms, (n_generated > 1 && d_ms > 0) ? 1000.0 * static_cast<double>(n_generated - 1) / d_ms : 0.0);
         return b;
     };
+    // The not-yet-sent answer logprobs as a JSON field (",\"logprobs\":..."), empty when there are none.
+    auto lp_take = [&](bool always = false) -> std::string {
+        if (lp_top < 0 || (lp_sent >= lp_answer.size() && !always)) return {};
+        auto bytes = [](const std::string& b) {
+            std::string j = "[";
+            for (size_t i = 0; i < b.size(); ++i) j += (i ? "," : "") + std::to_string(static_cast<unsigned char>(b[i]));
+            return j + "]";
+        };
+        auto num = [](float v) {
+            char b[32];
+            std::snprintf(b, sizeof(b), "%.6g", std::isfinite(v) ? v : -9999.0f);
+            return std::string(b);
+        };
+        auto item = [&](int32_t t, float lp) {
+            const std::string b = tok.decode_token(t);
+            return "{\"token\":\"" + json_escape(utf8_lossy(b)) + "\",\"logprob\":" + num(lp) + ",\"bytes\":" + bytes(b);
+        };
+        std::string j;
+        if (chat || ollama) {
+            // OpenAI chat: {"content":[{token, logprob, bytes, top_logprobs:[...]}]}; Ollama: the array alone.
+            std::string arr = "[";
+            for (size_t i = lp_sent; i < lp_answer.size(); ++i) {
+                const TokenLogprob& e = lp_answer[i];
+                arr += (i > lp_sent ? "," : "") + item(e.token, e.logprob) + ",\"top_logprobs\":[";
+                for (size_t k = 0; k < e.top.size(); ++k) arr += (k ? "," : "") + item(e.top[k].first, e.top[k].second) + "}";
+                arr += "]}";
+            }
+            arr += "]";
+            j = ollama ? ",\"logprobs\":" + arr : ",\"logprobs\":{\"content\":" + arr + "}";
+        } else {
+            // OpenAI completions (legacy): parallel arrays; top_logprobs maps token text -> logprob.
+            std::string toks = "[", lps = "[", tops = "[", offs = "[";
+            for (size_t i = lp_sent; i < lp_answer.size(); ++i) {
+                const TokenLogprob& e = lp_answer[i];
+                const char* sep = i > lp_sent ? "," : "";
+                const std::string b = tok.decode_token(e.token);
+                toks += sep + ("\"" + json_escape(utf8_lossy(b)) + "\"");
+                lps += sep + num(e.logprob);
+                offs += sep + std::to_string(lp_text_off);
+                lp_text_off += b.size();
+                tops += std::string(sep) + "{";
+                for (size_t k = 0; k < e.top.size(); ++k)
+                    tops += (k ? "," : "") + ("\"" + json_escape(utf8_lossy(tok.decode_token(e.top[k].first))) + "\":") +
+                            num(e.top[k].second);
+                tops += "}";
+            }
+            j = ",\"logprobs\":{\"tokens\":" + toks + "],\"token_logprobs\":" + lps + "],\"top_logprobs\":" + tops +
+                "],\"text_offset\":" + offs + "]}";
+        }
+        lp_sent = lp_answer.size();
+        return j;
+    };
+    // Tool calls [from, to) as JSON: OpenAI {"index", "id", "type", "function": {"name", "arguments": "<json>"}};
+    // Ollama {"function": {"index", "name", "arguments": {...}}}.
+    auto calls_json = [&](size_t from, size_t to) {
+        std::string j = "[";
+        for (size_t i = from; i < to; ++i) {
+            const ToolCall& c = calls[i];
+            if (i > from) j += ",";
+            if (ollama) {
+                j += "{\"id\":\"" + json_escape(c.id) + "\",\"function\":{\"index\":" + std::to_string(i) + ",\"name\":\"" +
+                     json_escape(c.name) + "\",\"arguments\":" + c.arguments + "}}";
+            } else {
+                j += "{\"index\":" + std::to_string(i) + ",\"id\":\"" + json_escape(c.id) +
+                     "\",\"type\":\"function\",\"function\":{\"name\":\"" + json_escape(c.name) + "\",\"arguments\":\"" +
+                     json_escape(c.arguments) + "\"}}";
+            }
+        }
+        return j + "]";
+    };
     auto chunk_json = [&](const std::string& delta, const std::string& think_delta, const char* finish) {
+        // Logprobs go with the chunks that carry answer text (and the last one).
+        const std::string lp = (!delta.empty() || finish) ? lp_take() : std::string();
+        if (ollama) return ollama_obj(delta, think_delta, false) + lp + "}";
         std::string j = chunk_head();
         if (chat) {
             j += "\"delta\":{";
@@ -373,13 +613,13 @@ void handle_generate(SOCKET s, ServerState& st, const HttpRequest& req, bool cha
         } else {
             j += "\"text\":\"" + json_escape(delta) + "\"";
         }
-        j += std::string(",\"finish_reason\":") + (finish ? std::string("\"") + finish + "\"" : "null") + "}]";
+        j += lp + std::string(",\"finish_reason\":") + (finish ? std::string("\"") + finish + "\"" : "null") + "}]";
         if (!finish) j += live_timings();
         return j + "}";
     };
     auto sse = [&](const std::string& json) {
         if (client_gone) return;
-        if (!send_all(s, "data: " + json + "\n\n")) {
+        if (!send_all(s, ollama ? json + "\n" : "data: " + json + "\n\n")) {
             client_gone = true;
             engine.request_stop();
         }
@@ -391,7 +631,7 @@ void handle_generate(SOCKET s, ServerState& st, const HttpRequest& req, bool cha
                       ids.size(), processed, ms);
         return std::string(b);
     };
-    if (stream && chat) {
+    if (stream && chat && !ollama) {
         sse(chunk_head() + "\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]" +
             progress(0, 0.0) + "}");
     }
@@ -400,6 +640,28 @@ void handle_generate(SOCKET s, ServerState& st, const HttpRequest& req, bool cha
     for (const std::string& stop : stops) hold = (std::max)(hold, stop.size() - 1);
     ReplyParser parser(style, reasoning);
     auto on_delta = [&](const ReplyParser::Delta& d) {
+        for (const ReplyParser::RawToolCall& rc : d.calls) {
+            auto tc = parse_tool_call(style, rc.name, rc.body, tools);
+            if (!tc) {
+                // Not a well-formed call: keep the model's text as part of the answer instead of losing it.
+                ReplyParser::Delta t;
+                t.content = style == ChatStyle::Inkling ? rc.body : "<tool_call>" + rc.body + "</tool_call>";
+                if (!stopped_by_string) { text += t.content; if (stream) { sse(chunk_json(t.content, "", nullptr)); emitted = text.size(); } }
+                continue;
+            }
+            tc->id = "call_" + std::to_string(created) + "_" + std::to_string(st.req_counter) + "_" + std::to_string(calls.size());
+            calls.push_back(std::move(*tc));
+            if (stream) {
+                // Send any answer text held back for stop strings first, then the call.
+                if (text.size() > emitted) { sse(chunk_json(text.substr(emitted), "", nullptr)); emitted = text.size(); }
+                if (ollama) {
+                    sse(ollama_obj("", "", false, calls_json(calls.size() - 1, calls.size())) + "}");
+                } else {
+                    sse(chunk_head() + "\"delta\":{\"tool_calls\":" + calls_json(calls.size() - 1, calls.size()) +
+                        "},\"finish_reason\":null}]}");
+                }
+            }
+        }
         if (!d.thinking.empty()) {
             thinking += d.thinking;
             if (stream) sse(chunk_json("", d.thinking, nullptr));
@@ -429,18 +691,30 @@ void handle_generate(SOCKET s, ServerState& st, const HttpRequest& req, bool cha
     st.end_reasoning = false;
     bool skip_thinking = false; // set when "Skip reasoning" arrived while the model was thinking
     std::vector<int32_t> generated;
+    uint64_t next_pos = ids.size(); // sequence position of the next reported token
+    // Copies the sampler's entry for the token at `pos` into lp_answer (entries are in position order).
+    auto lp_keep = [&](uint64_t pos) {
+        for (size_t i = lp_all.size(); i-- > 0;) {
+            if (lp_all[i].pos == pos) { lp_answer.push_back(lp_all[i]); return; }
+            if (lp_all[i].pos < pos) return;
+        }
+    };
     auto on_token = [&](int32_t t) {
         generated.push_back(t);
+        const uint64_t pos = next_pos++;
         if (n_generated++ == 0) {
             t_first = clock::now();
-            if (stream && chat && return_progress)
+            if (stream && chat && return_progress && !ollama)
                 sse(chunk_head() + "\"delta\":{},\"finish_reason\":null}]" +
                     progress(ids.size(), std::chrono::duration<double, std::milli>(t_first - t_start).count()) + "}");
         }
         if (stopped_by_string || client_gone) return;
         if (chat) {
-            on_delta(parser.feed(tok, t));
+            const ReplyParser::Delta d = parser.feed(tok, t);
+            if (lp_top >= 0 && !parser.in_thinking() && !parser.in_tool_call() && !tok.is_special(t)) lp_keep(pos);
+            on_delta(d);
         } else {
+            if (lp_top >= 0) lp_keep(pos);
             ReplyParser::Delta d;
             d.content = tok.decode_token(t);
             on_delta(d);
@@ -459,10 +733,13 @@ void handle_generate(SOCKET s, ServerState& st, const HttpRequest& req, bool cha
         const std::vector<int32_t> close = tok.encode(reasoning_close(style), true);
         for (int32_t t : close) on_delta(parser.feed(tok, t));
         cont.insert(cont.end(), close.begin(), close.end());
+        next_pos += close.size();
         const size_t used = gr->generated_tokens + close.size();
         if (used < max_tokens && cont.size() + 1 < ctx) {
             const size_t left = (std::min)(max_tokens - used, ctx - cont.size() - 1);
-            auto gr2 = engine.generate(cont, left, sp, on_token);
+            SamplerParams sp2 = sp;
+            sp2.grammar_trigger.clear(); // the thinking is closed: the answer starts now
+            auto gr2 = engine.generate(cont, left, sp2, on_token);
             if (!gr2) {
                 gr = gr2;
             } else {
@@ -475,11 +752,12 @@ void handle_generate(SOCKET s, ServerState& st, const HttpRequest& req, bool cha
     }
     if (gr && chat && !stopped_by_string) on_delta(parser.flush());
     if (!gr) {
-        if (stream) sse("{\"error\":{\"message\":\"" + json_escape(gr.error().message) + "\"}}");
+        if (stream && ollama) sse("{\"error\":\"" + json_escape(gr.error().message) + "\"}");
+        else if (stream) sse("{\"error\":{\"message\":\"" + json_escape(gr.error().message) + "\"}}");
         else send_error(s, 500, "Internal Server Error", gr.error().message);
         return;
     }
-    const char* finish = (stopped_by_string || gr->ended_turn) ? "stop" : "length";
+    const char* finish = (stopped_by_string || gr->ended_turn) ? (calls.empty() ? "stop" : "tool_calls") : "length";
     const std::string usage = "{\"prompt_tokens\":" + std::to_string(ids.size()) +
                               ",\"completion_tokens\":" + std::to_string(gr->generated_tokens) +
                               ",\"total_tokens\":" + std::to_string(ids.size() + gr->generated_tokens) + "}";
@@ -490,6 +768,24 @@ void handle_generate(SOCKET s, ServerState& st, const HttpRequest& req, bool cha
                   gr->reused_tokens, gr->prompt_tokens - gr->reused_tokens, gr->prefill_ms, gr->prefill_tps,
                   gr->generated_tokens, gr->decode_ms, gr->decode_tps);
     const std::string timings = tbuf;
+    if (ollama) {
+        const double total_ms = std::chrono::duration<double, std::milli>(clock::now() - t_start).count();
+        char ob[400];
+        std::snprintf(ob, sizeof(ob),
+                      ",\"done_reason\":\"%s\",\"total_duration\":%lld,\"load_duration\":0,\"prompt_eval_count\":%zu,"
+                      "\"prompt_eval_duration\":%lld,\"eval_count\":%zu,\"eval_duration\":%lld}",
+                      std::strcmp(finish, "length") == 0 ? "length" : "stop", (long long)(total_ms * 1e6), ids.size(),
+                      (long long)(gr->prefill_ms * 1e6), gr->generated_tokens, (long long)(gr->decode_ms * 1e6));
+        if (stream) {
+            if (text.size() > emitted) sse(chunk_json(text.substr(emitted), "", nullptr));
+            sse(ollama_obj("", "", true) + lp_take() + ob);
+        } else {
+            send_response(s, 200, "OK",
+                          ollama_obj(text, thinking, true, calls.empty() ? std::string() : calls_json(0, calls.size())) +
+                              lp_take(true) + ob);
+        }
+        return;
+    }
     if (stream) {
         if (text.size() > emitted) sse(chunk_json(text.substr(emitted), "", nullptr));
         std::string fin = chunk_json("", "", finish);
@@ -503,13 +799,16 @@ void handle_generate(SOCKET s, ServerState& st, const HttpRequest& req, bool cha
                       "\",\"created\":" + std::to_string(created) + ",\"model\":\"" + json_escape(st.model_id) +
                       "\",\"choices\":[{\"index\":0,";
     if (chat) {
-        out += "\"message\":{\"role\":\"assistant\",\"content\":\"" + json_escape(text) + "\"";
+        // OpenAI: content is null when the reply is only tool calls.
+        out += "\"message\":{\"role\":\"assistant\",\"content\":" +
+               (text.empty() && !calls.empty() ? std::string("null") : "\"" + json_escape(text) + "\"");
         if (!thinking.empty()) out += ",\"reasoning_content\":\"" + json_escape(thinking) + "\"";
+        if (!calls.empty()) out += ",\"tool_calls\":" + calls_json(0, calls.size());
         out += "}";
     } else {
         out += "\"text\":\"" + json_escape(text) + "\"";
     }
-    out += std::string(",\"finish_reason\":\"") + finish + "\"}],\"usage\":" + usage + ",\"timings\":" + timings + "}";
+    out += lp_take(true) + std::string(",\"finish_reason\":\"") + finish + "\"}],\"usage\":" + usage + ",\"timings\":" + timings + "}";
     send_response(s, 200, "OK", out);
 }
 
@@ -605,6 +904,124 @@ std::string models_json(const ServerState& st) {
            "\"capabilities\":[\"completion\"],\"details\":{\"format\":\"gguf\"}}]}";
 }
 
+template <class F>
+void with_json(SOCKET s, const HttpRequest& req, F&& f) {
+    auto jr = parse_json(req.body);
+    if (!jr) { send_error(s, 400, "Bad Request", "invalid JSON body"); return; }
+    f(*jr);
+}
+
+// Ollama request -> the OpenAI-shaped body handle_generate reads. /api/generate becomes a chat turn
+// (system + prompt) unless "raw" is set, in which case the prompt goes to the model as is.
+JsonValue ollama_to_openai(const JsonValue& in, bool is_chat, bool& as_chat) {
+    JsonObject out;
+    if (is_chat) {
+        JsonArray msgs;
+        if (const JsonValue* m = in.get("messages"); m && m->as_array()) {
+            for (const JsonValue& x : *m->as_array()) {
+                JsonObject mo;
+                mo["role"] = JsonValue{get_str(x, "role", "user")};
+                mo["content"] = JsonValue{get_str(x, "content")};
+                if (const JsonValue* th = x.get("thinking"); th && th->as_string()) mo["reasoning_content"] = *th;
+                for (const char* k : {"tool_calls", "tool_name", "tool_call_id", "name"})
+                    if (const JsonValue* v = x.get(k)) mo[k] = *v;
+                msgs.push_back(JsonValue{mo});
+            }
+        }
+        out["messages"] = JsonValue{msgs};
+        as_chat = true;
+    } else if (get_bool(in, "raw", false)) {
+        out["prompt"] = JsonValue{get_str(in, "prompt")};
+        as_chat = false;
+    } else {
+        JsonArray msgs;
+        const std::string sys = get_str(in, "system");
+        if (!sys.empty()) {
+            JsonObject m;
+            m["role"] = JsonValue{std::string("system")};
+            m["content"] = JsonValue{sys};
+            msgs.push_back(JsonValue{m});
+        }
+        JsonObject m;
+        m["role"] = JsonValue{std::string("user")};
+        m["content"] = JsonValue{get_str(in, "prompt")};
+        msgs.push_back(JsonValue{m});
+        out["messages"] = JsonValue{msgs};
+        as_chat = true;
+    }
+    out["stream"] = JsonValue{get_bool(in, "stream", true)}; // Ollama streams unless told not to
+    if (const JsonValue* f = in.get("format")) out["format"] = *f;
+    if (const JsonValue* t = in.get("tools")) out["tools"] = *t;
+    if (const JsonValue* v = in.get("logprobs")) out["logprobs"] = *v;
+    if (const JsonValue* v = in.get("top_logprobs")) out["top_logprobs"] = *v;
+    if (const JsonValue* t = in.get("think")) {
+        if (t->as_bool()) {
+            JsonObject kw;
+            kw["enable_thinking"] = *t;
+            out["chat_template_kwargs"] = JsonValue{kw};
+        } else if (t->as_string()) {
+            out["reasoning_effort"] = *t;
+        }
+    }
+    if (const JsonValue* o = in.get("options"); o && o->as_object()) {
+        static const std::pair<const char*, const char*> kMap[] = {
+            {"temperature", "temperature"}, {"top_p", "top_p"}, {"top_k", "top_k"}, {"min_p", "min_p"},
+            {"seed", "seed"}, {"num_predict", "max_tokens"}, {"repeat_penalty", "repeat_penalty"},
+            {"repeat_last_n", "repeat_last_n"}, {"presence_penalty", "presence_penalty"},
+            {"frequency_penalty", "frequency_penalty"}, {"stop", "stop"}};
+        for (const auto& [from, to] : kMap)
+            if (const JsonValue* v = o->get(from)) out[to] = *v;
+    }
+    return JsonValue{out};
+}
+
+// Model size and quantization guessed from the file name (e.g. "Qwen3.5-4B-Q4_K_M").
+void name_details(const std::string& id, std::string& params, std::string& quant) {
+    params.clear();
+    quant.clear();
+    for (size_t i = 0; i < id.size(); ++i) {
+        if ((i == 0 || id[i - 1] == '-' || id[i - 1] == '_') && std::isdigit(static_cast<unsigned char>(id[i]))) {
+            size_t j = i;
+            while (j < id.size() && (std::isdigit(static_cast<unsigned char>(id[j])) || id[j] == '.')) ++j;
+            if (j < id.size() && (id[j] == 'B' || id[j] == 'b') && (j + 1 == id.size() || id[j + 1] == '-' || id[j + 1] == '_')) {
+                params = id.substr(i, j - i + 1);
+                params.back() = 'B';
+            }
+        }
+    }
+    const size_t q = id.find("-Q");
+    const size_t t = id.find("-PTQ");
+    if (q != std::string::npos) quant = id.substr(q + 1);
+    else if (t != std::string::npos) quant = id.substr(t + 1);
+    for (const char* tag : {"-mtp"}) if (quant.size() > 4 && quant.substr(quant.size() - 4) == tag) quant.resize(quant.size() - 4);
+}
+
+std::string ollama_details(const ServerState& st) {
+    std::string params, quant;
+    name_details(st.model_id, params, quant);
+    const char* family = st.engine->style() == ChatStyle::Inkling ? "inkling2" : "qwen";
+    return "{\"parent_model\":\"\",\"format\":\"gguf\",\"family\":\"" + std::string(family) + "\",\"families\":[\"" +
+           family + "\"],\"parameter_size\":\"" + json_escape(params) + "\",\"quantization_level\":\"" +
+           json_escape(quant) + "\"}";
+}
+
+std::string ollama_model_json(const ServerState& st, bool running) {
+    const std::string id = json_escape(st.model_id);
+    std::string j = "{\"name\":\"" + id + "\",\"model\":\"" + id + "\",\"size\":" +
+                    std::to_string(st.engine->file_bytes()) + ",\"digest\":\"\",\"details\":" + ollama_details(st);
+    if (running) j += ",\"expires_at\":\"2099-01-01T00:00:00Z\",\"size_vram\":0,\"context_length\":" +
+                      std::to_string(st.engine->context());
+    else j += ",\"modified_at\":\"" + iso_now() + "\"";
+    return j + "}";
+}
+
+std::string ollama_show_json(const ServerState& st) {
+    return "{\"modelfile\":\"\",\"parameters\":\"\",\"template\":\"" + json_escape(st.engine->chat_template()) +
+           "\",\"details\":" + ollama_details(st) + ",\"model_info\":{\"general.context_length\":" +
+           std::to_string(st.engine->context()) + "},\"capabilities\":[\"completion\"" +
+           ",\"thinking\"" + "]}";
+}
+
 void handle_client(SOCKET s, ServerState& st) {
     HttpRequest req;
     if (!read_request(s, req)) return;
@@ -629,9 +1046,33 @@ void handle_client(SOCKET s, ServerState& st) {
         send_response(s, 200, "OK", "[{\"id\":0,\"n_ctx\":" + std::to_string(st.engine->context()) +
                                     ",\"speculative\":false,\"is_processing\":" + (st.busy ? "true" : "false") + "}]");
     } else if (req.method == "POST" && (path == "/v1/completions" || path == "/completions" || path == "/completion")) {
-        st.model_thread.run([&] { handle_generate(s, st, req, false); });
+        st.model_thread.run([&] { with_json(s, req, [&](const JsonValue& b) { handle_generate(s, st, b, false); }); });
     } else if (req.method == "POST" && (path == "/v1/chat/completions" || path == "/chat/completions")) {
-        st.model_thread.run([&] { handle_generate(s, st, req, true); });
+        st.model_thread.run([&] { with_json(s, req, [&](const JsonValue& b) { handle_generate(s, st, b, true); }); });
+    } else if (req.method == "POST" && path == "/apply-template") {
+        st.model_thread.run([&] {
+            with_json(s, req, [&](const JsonValue& b) { handle_generate(s, st, b, true, Api::OpenAI, true); });
+        });
+    } else if (req.method == "POST" && (path == "/api/chat" || path == "/api/generate")) {
+        auto jr = parse_json(req.body);
+        if (!jr) {
+            send_ollama_error(s, 400, "Bad Request", "invalid JSON body");
+        } else {
+            const bool is_chat = path == "/api/chat";
+            bool as_chat = true;
+            const JsonValue body = ollama_to_openai(*jr, is_chat, as_chat);
+            st.model_thread.run([&] { handle_generate(s, st, body, as_chat, is_chat ? Api::OllamaChat : Api::OllamaGenerate); });
+        }
+    } else if (req.method == "GET" && path == "/api/tags") {
+        send_response(s, 200, "OK", "{\"models\":[" + ollama_model_json(st, false) + "]}");
+    } else if (req.method == "GET" && path == "/api/ps") {
+        send_response(s, 200, "OK", "{\"models\":[" + ollama_model_json(st, true) + "]}");
+    } else if (req.method == "GET" && path == "/api/version") {
+        send_response(s, 200, "OK", "{\"version\":\"0.13.0\"}");
+    } else if (req.method == "POST" && path == "/api/show") {
+        send_response(s, 200, "OK", ollama_show_json(st));
+    } else if (path.rfind("/api/", 0) == 0) {
+        send_ollama_error(s, 501, "Not Implemented", "this Ollama endpoint is not supported by ramyainfer");
     } else if (req.method == "POST" && path == "/tokenize") {
         handle_tokenize(s, st, req);
     } else if (req.method == "POST" && path == "/detokenize") {

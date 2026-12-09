@@ -1,4 +1,5 @@
 #include "core/json_min.hpp"
+#include <cmath>
 
 #include <cctype>
 #include <charconv>
@@ -167,9 +168,12 @@ void dump_into(const JsonValue& v, std::string& out) {
     if (auto b = v.as_bool(); b.has_value()) { out += (*b ? "true" : "false"); return; }
     if (v.is_int()) { out += std::to_string(std::get<int64_t>(v.data)); return; }
     if (v.is_double()) {
+        // Shortest text that reads back as the same double (0.1 -> "0.1", not "0.10000000000000001").
+        const double d = std::get<double>(v.data);
+        if (!std::isfinite(d)) { out += "null"; return; }
         char buf[64];
-        std::snprintf(buf, sizeof(buf), "%.17g", std::get<double>(v.data));
-        out += buf;
+        const auto r = std::to_chars(buf, buf + sizeof(buf), d);
+        out.append(buf, r.ptr);
         return;
     }
     if (auto s = v.as_string()) {

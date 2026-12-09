@@ -1727,8 +1727,16 @@ Result<Inkling2GenStats> Inkling2Model::generate(
     if (prompt_tokens.empty()) return fail("Prompt cannot be empty");
     in_generate_ = true;
     stop_requested_ = false;
-    Sampler sampler(sampling);
-    active_sampler_ = sampling.greedy() ? nullptr : &sampler;
+    SamplerParams sp = sampling;
+    prepare_dry_breakers(sp, logits_buf_.size(), [&](int32_t t) { return tokenizer_.decode_token(t); });
+    if (sp.grammar) {
+        sp.token_bytes = &tokenizer_.token_bytes();
+        sp.special_tokens = &tokenizer_.special_mask();
+        if (sp.eog_tokens.empty()) sp.eog_tokens = {tokenizer_.eos_id()};
+    }
+    Sampler sampler(sp);
+    sampler.set_history(prompt_tokens.data(), prompt_tokens.size());
+    active_sampler_ = sp.plain_greedy() ? nullptr : &sampler;
     struct Guard { bool& f; Sampler*& s; ~Guard() { f = false; s = nullptr; } } guard{in_generate_, active_sampler_};
 
     Inkling2GenStats stats{};
@@ -1764,6 +1772,7 @@ Result<Inkling2GenStats> Inkling2Model::generate(
         ++stats.generated_tokens;
         if (on_token) on_token(next_tok);
         if (stop_requested_ || step + 1 == max_new_tokens) break;
+        if (active_sampler_) active_sampler_->note(cur_pos, next_tok);
         if (auto r = eval_tokens(&next_tok, 1, cur_pos++, true); !r) {
             reset_kv();
             return r.error();

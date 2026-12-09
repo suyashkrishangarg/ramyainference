@@ -488,6 +488,21 @@ std::string Tokenizer::decode_token(int32_t id) const {
     return bytes;
 }
 
+void Tokenizer::build_tables() const {
+    std::call_once(tables_once_, [this] {
+        const size_t n = id_to_token_.size();
+        token_bytes_.resize(n);
+        special_mask_.assign(n, 0);
+        for (size_t i = 0; i < n; ++i) {
+            token_bytes_[i] = decode_token(static_cast<int32_t>(i));
+            special_mask_[i] = is_special(static_cast<int32_t>(i)) ? 1 : 0;
+        }
+    });
+}
+
+const std::vector<std::string>& Tokenizer::token_bytes() const { build_tables(); return token_bytes_; }
+const std::vector<uint8_t>& Tokenizer::special_mask() const { build_tables(); return special_mask_; }
+
 std::string Tokenizer::decode(const std::vector<int32_t>& ids) const {
     std::string out;
     for (int32_t id : ids) {

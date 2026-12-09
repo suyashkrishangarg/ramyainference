@@ -1,5 +1,5 @@
 # Builds ramyainfer for Windows and Linux on every push, runs the tests that need no large models plus a real
-# chat/server check with Qwen3-0.6B, and packages ready-to-run downloads.
+# chat/server check with Qwen3.5-0.8B, and packages ready-to-run downloads.
 # Pushing a tag like v0.1.0 also publishes those downloads as a GitHub Release.
 name: build
 
@@ -14,8 +14,8 @@ permissions:
   contents: read
 
 env:
-  SMOKE_MODEL_URL: https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q8_0.gguf
-  SMOKE_MODEL: Qwen3-0.6B-Q8_0.gguf
+  SMOKE_MODEL_URL: https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/main/Qwen3.5-0.8B-Q8_0.gguf
+  SMOKE_MODEL: Qwen3.5-0.8B-Q8_0.gguf
 
 jobs:
   windows:
@@ -56,6 +56,8 @@ jobs:
         run: |
           build\test_slice2_kernels.exe || exit /b 1
           build\test_slice2.exe || exit /b 1
+          build\test_features.exe || exit /b 1
+          build\test_chat.exe || exit /b 1
       - name: Chat and server smoke test
         shell: bash
         run: |
@@ -114,6 +116,8 @@ jobs:
         run: |
           ./build/test_slice2_kernels
           ./build/test_slice2
+          ./build/test_features
+          ./build/test_chat
       - name: Chat and server smoke test
         run: |
           printf 'What is the capital of France? Answer in one word.\nAnd of Germany?\n/exit\n' | ./build/ramyainfer chat -m "models/$SMOKE_MODEL" --temp 0 --no-color | tee chat.txt

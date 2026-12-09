@@ -734,14 +734,14 @@ bool test_bonsai_golden_parity(Qwen35Model& model) {
 // Golden = upstream llama.cpp b12669 (30ec35ae2) CPU:
 //   llama-completion -m Qwen3.5-0.8B-Q8_0.gguf -p <prompt> -n 64 --temp 0 -t 4 -dev none -no-cnv
 const wchar_t* const kQwen35SmallPath =
-    model_file(L"Qwen3.5-0.8B-Q8_0.gguf");
+    model_file(L"Qwen3.5-0.8B-Q8_0.packed");
 constexpr const char* kQwen35SmallGolden = R"GOLD(The sky appears blue because sunlight is scattered by the Earth's atmosphere, with shorter wavelengths of blue light being scattered more effectively than longer ones. This scattering effect is most pronounced at the upper levels of the atmosphere, where the path length for light is greatest, giving us the classic blue hue we see.
 
 Furthermore, the)GOLD";
 
 bool test_qwen35_small_golden() {
     if (!std::filesystem::exists(kQwen35SmallPath)) {
-        std::printf("Test 1b [SKIP]: Qwen3.5-0.8B-Q8_0.gguf not found\n");
+        std::printf("Test 1b [SKIP]: Qwen3.5-0.8B-Q8_0.packed not found\n");
         return true;
     }
     std::printf("Test 1b: Qwen3.5-0.8B-Q8_0 greedy parity vs upstream llama.cpp...\n");
@@ -1096,7 +1096,7 @@ bool test_synthetic_moe(GGMLType expert_type) {
 // cached KV / DeltaNet state and still generate exactly what a fresh (uncached) run generates.
 bool test_prefix_reuse() {
     std::printf("Test 1e: multi-turn prompt-prefix reuse (hybrid + dense) == fresh run...\n");
-    for (const wchar_t* path : {model_file(L"Qwen3.5-0.8B-Q8_0.gguf"),
+    for (const wchar_t* path : {model_file(L"Qwen3.5-0.8B-Q8_0.packed"),
                                 model_file(L"Qwen3-0.6B-Q8_0.gguf")}) {
         if (!std::filesystem::exists(path)) continue;
         Qwen35RunConfig cfg;

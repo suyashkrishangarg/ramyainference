@@ -1,4 +1,5 @@
 #include "core/types.hpp"
+#include "core/grammar.hpp"
 #include "core/gguf.hpp"
 #include "core/safetensors.hpp"
 #include "core/packed_format.hpp"
@@ -25,6 +26,8 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -336,6 +339,13 @@ int cmd_run(int argc, char** argv) {
         if (a == "--top-p" && i + 1 < argc) { sampling.top_p = static_cast<float>(std::atof(argv[++i])); continue; }
         if (a == "--min-p" && i + 1 < argc) { sampling.min_p = static_cast<float>(std::atof(argv[++i])); continue; }
         if (a == "--seed" && i + 1 < argc) { sampling.seed = std::strtoull(argv[++i], nullptr, 10); continue; }
+        if (i + 1 < argc && apply_sampling_flag(a, argv[i + 1], sampling)) { ++i; continue; }
+        {
+            std::string gerr;
+            const int gr = apply_grammar_flag(a, i + 1 < argc ? argv[i + 1] : nullptr, sampling, gerr);
+            if (gr < 0) { std::fprintf(stderr, "%s\n", gerr.c_str()); return 1; }
+            if (gr > 0) { ++i; continue; }
+        }
         if (a == "--generic") { force_generic = true; continue; }
         if ((a == "-m" || a == "--model") && i + 1 < argc) model_path = argv[++i];
         else if ((a == "-p" || a == "--prompt") && i + 1 < argc) prompt = argv[++i];
@@ -357,7 +367,9 @@ int cmd_run(int argc, char** argv) {
         else if (a == "--speculate") speculate = true;
     }
     if (model_path.empty()) {
-        std::fprintf(stderr, "Usage: ramyainfer run -m <model.packed|gguf> [-p prompt] [-n max_tok] [-t threads] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--gpu auto|cuda|vk|off] [--moe-cache-mb N] [--moe-spec] [--speculate] [--no-mtp] [--temp T --top-k K --top-p P --min-p M --seed S] [--profile]\n");
+        std::fprintf(stderr, "Usage: ramyainfer run -m <model.packed|gguf> [-p prompt] [-n max_tok] [-t threads] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--gpu auto|cuda|vk|off] [--moe-cache-mb N] [--moe-spec] [--speculate] [--no-mtp] [--temp T --top-k K --top-p P --min-p M --seed S] [--profile]\n"
+                     "Structured output: --grammar GBNF | --grammar-file F | --json-schema JSON | --json-schema-file F\n"
+                     "Repetition control:\n%s", kSamplingFlagsHelp);
         return 1;
     }
 

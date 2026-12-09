@@ -65,39 +65,32 @@ int main() {
     try {
     std::printf("=== winfer Slice 2 Kernel & Tokenizer Verification ===\n");
 
-    // 1. Tokenizer check on Qwen3-0.6B-Q8_0.gguf AND .packed
+    // 1. Tokenizer check on Qwen3.5-0.8B-Q8_0.packed (its embedded GGUF header) vs llama.cpp's llama-tokenize
     {
-        auto gf = GGUFFile::open(L"models/Qwen3-0.6B-Q8_0.gguf");
-        CHECK(gf.has_value(), "open Qwen3-0.6B-Q8_0.gguf");
-        Tokenizer tok;
-        auto tr = tok.load_from_gguf(*gf);
-        CHECK(tr.has_value(), tr ? "ok" : tr.error().message.c_str());
-
         const std::string prompt =
             "<|im_start|>user\nExplain how a CPU cache works in 2 sentences.<|im_end|>\n"
             "<|im_start|>assistant\n<think>\n\n</think>\n\n";
-        auto ids = tok.encode(prompt, true);
+        // llama-tokenize b12669 --ids --no-bos on the same text:
         const std::vector<int32_t> expected{
-            151644, 872, 198, 840, 20772, 1246, 264, 13940, 6500, 4278, 304, 220,
-            17, 22870, 13, 151645, 198, 151644, 77091, 198, 151667, 271, 151668, 271
+            248045, 846, 198, 814, 20139, 1204, 264, 13540, 6297, 4138, 303, 220,
+            17, 22157, 13, 248046, 198, 248045, 74455, 198, 248068, 271, 248069, 271
         };
+        auto pf = PackedFile::open(L"models/Qwen3.5-0.8B-Q8_0.packed");
+        CHECK(pf.has_value(), "open Qwen3.5-0.8B-Q8_0.packed");
+        auto gf_p = GGUFFile::open(L"models/Qwen3.5-0.8B-Q8_0.packed", pf->footer.hdr_copy_off);
+        CHECK(gf_p.has_value(), "open embedded GGUF header in .packed");
+        Tokenizer tok;
+        auto tr = tok.load_from_gguf(*gf_p);
+        CHECK(tr.has_value(), tr ? "ok" : tr.error().message.c_str());
+        auto ids = tok.encode(prompt, true);
         if (ids != expected) {
             std::fprintf(stderr, "Tokenizer mismatch! got %zu tokens vs expected %zu:\n", ids.size(), expected.size());
             for (size_t i = 0; i < ids.size(); ++i) std::fprintf(stderr, " %d", ids[i]);
             std::fprintf(stderr, "\n");
             return 1;
         }
-        std::string roundtrip = tok.decode(ids);
-        CHECK(roundtrip == prompt, "tokenizer decode roundtrip mismatch");
-
-        auto pf = PackedFile::open(L"models/Qwen3-0.6B-Q8_0.packed");
-        CHECK(pf.has_value(), "open Qwen3-0.6B-Q8_0.packed");
-        auto gf_p = GGUFFile::open(L"models/Qwen3-0.6B-Q8_0.packed", pf->footer.hdr_copy_off);
-        CHECK(gf_p.has_value(), "open embedded GGUF header in .packed");
-        Tokenizer tok2;
-        CHECK(tok2.load_from_gguf(*gf_p).has_value(), "load tokenizer from .packed");
-        CHECK(tok2.encode(prompt, true) == expected, "packed tokenizer mismatch");
-        std::printf("[1] PASS: Tokenizer exact 24-token parity (gguf + .packed) & roundtrip decode\n");
+        CHECK(tok.decode(ids) == prompt, "tokenizer decode roundtrip mismatch");
+        std::printf("[1] PASS: Tokenizer exact 24-token parity with llama.cpp (.packed) & roundtrip decode\n");
     }
 
     // 2. Q8 activation quantization bit-exactness vs scalar ref

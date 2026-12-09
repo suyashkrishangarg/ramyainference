@@ -2744,6 +2744,7 @@ Result<void> Qwen35Model::eval_tokens(const int32_t* tokens, size_t n_tokens, ui
     maybe_shrink_moe_cache();
     if (!in_generate_) { state_tokens_.clear(); state_tokens_valid_ = false; }
     if (n_tokens == 0) return {};
+    if (active_sampler_) for (size_t i = 0; i < n_tokens; ++i) active_sampler_->note(pos0 + i, tokens[i]);
     if (pos0 + n_tokens > run_cfg_.max_context) {
         return fail("Sequence exceeds max_context (" + std::to_string(run_cfg_.max_context) + ")");
     }
@@ -3123,6 +3124,8 @@ Result<void> Qwen35Model::verify_draft_tokens(const int32_t* tokens, size_t n_to
     if (!loaded_) return fail("Model not loaded");
     if (!in_generate_) { state_tokens_.clear(); state_tokens_valid_ = false; }
     if (n_tokens == 0) return {};
+    // Draft tokens are noted before verification so each row's penalties see sequential decoding's history.
+    if (active_sampler_) for (size_t i = 0; i < n_tokens; ++i) active_sampler_->note(pos0 + i, tokens[i]);
     if (n_tokens == 1) {
         std::vector<float> cap;
         if (auto r = eval_tokens(tokens, 1, pos0, true, out_h_accepted ? &cap : nullptr); !r) return r.error();
@@ -3524,11 +3527,20 @@ Result<Qwen35GenStats> Qwen35Model::generate(const std::vector<int32_t>& prompt_
                                              const SamplerParams& sampling,
                                              const std::function<void(int32_t)>& on_token) {
     stop_requested_ = false;
-    Sampler sampler(sampling);
-    active_sampler_ = sampling.greedy() ? nullptr : &sampler;
+    SamplerParams sp = sampling;
+    prepare_dry_breakers(sp, cfg_.vocab_size, [&](int32_t t) { return tokenizer_.decode_token(t); });
+    if (sp.grammar) {
+        sp.token_bytes = &tokenizer_.token_bytes();
+        sp.special_tokens = &tokenizer_.special_mask();
+        if (sp.eog_tokens.empty()) sp.eog_tokens = {tokenizer_.im_end_id(), tokenizer_.eos_id()};
+        speculate = false; // the grammar state advances one sampled token at a time
+    }
+    Sampler sampler(sp);
+    active_sampler_ = sp.plain_greedy() ? nullptr : &sampler;
     struct ResetSampler { Sampler*& p; ~ResetSampler() { p = nullptr; } } reset_sampler{active_sampler_};
     if (!loaded_) return fail("Model not loaded");
     if (prompt_ids.empty()) return fail("Prompt cannot be empty");
+    sampler.set_history(prompt_ids.data(), prompt_ids.size());
     if (prompt_ids.size() + max_new_tokens > run_cfg_.max_context) {
         return fail("Prompt + max_new_tokens exceeds max_context");
     }

@@ -49,7 +49,9 @@ Decode on MoE models larger than RAM depends on expert reads from the SSD and va
 - **Inkling-2-Mini fix (2026-12-03):** prompts that sent 6 or more tokens to one expert in a prefill batch (most chat prompts) gave garbage because the 6-token NVFP4 kernel tile overwrote two constant registers. Fixed and covered by a test that now fails on any mismatch; a 22-token prompt's 48-token greedy continuation is byte-identical to llama.cpp, and batched prefill equals token-by-token decode. Earlier parity checks used a 5-token prompt and missed it (details in [progress.md](progress.md)).
 - **Supported Formats:** `Q8_0`, `Q4_0`, `PQ2_0`, `PTQ1_0`, `Q4_K`, `Q5_K`, `Q6_K`, `NVFP4`, `F32`/`BF16`.
 - **Supported Architectures:** `qwen3`, `qwen35` (Gated DeltaNet hybrid, MTP, Prism Hadamard, tied/untied heads), `qwen3moe`, `qwen35moe`, `inkling2`, `inkling2_loop`.
-- **Chat, web UI and OpenAI server for every supported model (incl. Inkling 2 Mini):** `chat` (terminal), `web` (llama.cpp's prebuilt chat UI, MIT, embedded; our small page at `/lite`), `serve` (`/v1/chat/completions` and `/v1/completions` with streaming, `stop`, sampling, `reasoning_content`, live `timings`, skip-reasoning control, prompt-prefix reuse; llama-server-style `/props`, `/slots`, `/tokenize`, `/detokenize`, `/health`, `/v1/models`).
+- **Chat, web UI and OpenAI server for every supported model (incl. Inkling 2 Mini):** `chat` (terminal), `web` (llama.cpp's prebuilt chat UI, MIT, embedded; our small page at `/lite`), `serve` (`/v1/chat/completions` and `/v1/completions` with streaming, `stop`, sampling, `reasoning_content`, live `timings`, skip-reasoning control, prompt-prefix reuse; llama-server-style `/props`, `/slots`, `/tokenize`, `/detokenize`, `/health`, `/v1/models`), plus Ollama's `/api/chat`, `/api/generate`, `/api/tags`, `/api/show` so Ollama apps work unchanged.
+- **JSON output and repetition control:** JSON Schema / `json_object` / GBNF grammars force valid structured output (also with thinking on); repeat, presence and frequency penalties and DRY; OpenAI-style `logprobs` with up to 20 alternatives per token. All keep speculative decoding lossless.
+- **Function calling (tools):** OpenAI and Ollama `tools`, streaming included; prompts match each model's chat template byte for byte (checked on Qwen3.5, Qwen3.6, Ternary Bonsai, Inkling 2). Qwen3.6 and Bonsai now get their own template rules (thinking on by default, Bonsai's reasoning-effort line).
 
 ---
 
@@ -122,18 +124,18 @@ cmd /c "call `"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC
 
 ```powershell
 # Chat (terminal / browser); without -m it uses the model in .\models or asks which one
-.\build\ramyainfer.exe pull qwen3-0.6b
+.\build\ramyainfer.exe pull qwen3.5-0.8b
 .\build\ramyainfer.exe chat
 .\build\ramyainfer.exe web
 
-# Optional: pre-pack a Qwen3 GGUF into .packed (also auto-created if you pass .gguf directly to run/bench)
-.\build\ramyainfer.exe pack models\Qwen3-0.6B-Q8_0.gguf
+# Optional: pre-pack a GGUF into .packed (also auto-created if you pass .gguf directly to run/bench)
+.\build\ramyainfer.exe pack models\Qwen3.5-0.8B-Q8_0.gguf
 
 # Generate text (use --speculate for lossless acceleration on edits/structured text)
-.\build\ramyainfer.exe run -m models\Qwen3-0.6B-Q8_0.packed -n 128 --speculate -p "Explain how a CPU cache works."
+.\build\ramyainfer.exe run -m models\Qwen3.5-0.8B-Q8_0.packed -n 128 --speculate -p "Explain how a CPU cache works."
 
 # Benchmark prefill (pp512) and decode (tg128)
-.\build\ramyainfer.exe bench -m models\Qwen3-0.6B-Q8_0.packed -p 512 -n 128 -r 3 -t 0 --profile
+.\build\ramyainfer.exe bench -m models\Qwen3.5-0.8B-Q8_0.packed -p 512 -n 128 -r 3 -t 0 --profile
 ```
 
 ### Linux (Colab, cloud machines, WSL)

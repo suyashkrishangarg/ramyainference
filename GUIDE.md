@@ -88,9 +88,9 @@ ramyainfer pull qwen3.5-4b
 
 | Your computer's memory | Good choice | Download |
 |---|---|---|
-| 4 GB | `qwen3-0.6b` (fast, simple answers) | 0.6 GB |
+| 4 GB | `qwen3.5-0.8b` (fast, simple answers) or `qwen3.5-2b` (a bit smarter) | 0.8–2 GB |
 | 8 GB | `qwen3.5-4b` (good everyday assistant) | 2.7 GB |
-| 16 GB or more | `qwen3-8b`, or the big `qwen3-30b-a3b` / `inkling-2-mini` / `qwen3.6-35b-a3b` (slower, smartest) | 5–22 GB |
+| 16 GB or more | `qwen3.5-9b`, or the big `inkling-2-mini` / `qwen3.6-35b-a3b` (slower, smartest) | 5.7–22 GB |
 
 If you have more than one model, `ramyainfer chat` and `ramyainfer web` show a numbered list. Type the number and press
 Enter. To pick one directly: `ramyainfer chat -m models\Qwen3.5-4B-Q4_K_M.gguf`.
@@ -112,13 +112,13 @@ Enter. To pick one directly: `ramyainfer chat -m models\Qwen3.5-4B-Q4_K_M.gguf`.
 |---|---|
 | The window opens and closes at once | Open a black window in the folder (Step "Chat in your web browser", points 1–2) and type `ramyainfer chat` to see the message. |
 | "Windows protected your PC" | Click **More info**, then **Run anyway**. |
-| "No model found yet" | Type `ramyainfer pull qwen3-0.6b`, then `ramyainfer chat`. |
+| "No model found yet" | Type `ramyainfer pull qwen3.5-0.8b`, then `ramyainfer chat`. |
 | The download stopped | Run the same `pull` command again: it continues. |
 | "too big for this computer" | Pick a smaller model from `ramyainfer pull`. |
 | Answers are very slow | Use a smaller model. Plug in a laptop's charger (on battery it runs slower). Close other big programs. |
 | "Cannot listen on 127.0.0.1:8080" | The web chat is already open in another black window. Use that one, or type `ramyainfer web --port 8081`. |
 | The answer is cut off | Type `continue`, or start with a larger limit: `ramyainfer chat -n 4096`. |
-| Wrong or silly answers | Small models make mistakes (the tiny `qwen3-0.6b` even gets some sums wrong). Try a bigger model or `--think low`. |
+| Wrong or silly answers | Small models make mistakes (the tiny `qwen3.5-0.8b` even gets some sums wrong). Try a bigger model or `--think low`. |
 
 ---
 
@@ -162,7 +162,7 @@ GCC 12+ or Clang 15+, CMake 3.24+, Ninja:
 ```bash
 git clone https://github.com/suyashkrishangarg/ramyainference.git && cd ramyainference
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build
-./build/ramyainfer pull qwen3-0.6b && ./build/ramyainfer chat
+./build/ramyainfer pull qwen3.5-0.8b && ./build/ramyainfer chat
 ```
 
 On Google Colab, `notebooks/colab_ramyainference.ipynb` builds this engine and llama.cpp, downloads every supported
@@ -201,6 +201,7 @@ several give a numbered list.
 | `--system "<text>"` | none | standing instructions |
 | `--temp`, `--top-p`, `--top-k`, `--min-p` | 0.7, 0.8, 20, 0 | sampling (`--temp 0` = always the most likely word) |
 | `--seed <n>` | random per reply | fixed seed for repeatable sampling |
+| `--repeat-penalty`, `--dry-multiplier`, ... | off | repetition control, see [Stopping repetition](#stopping-repetition) |
 | `-n <tokens>` | 2048 | longest reply |
 | `--ctx <tokens>` | 4096 | conversation memory; older turns are dropped when it is full |
 | `-t <threads>`, `--gpu auto\|cuda\|vk\|off`, `--speculate` | auto | same as `run` |
@@ -215,7 +216,7 @@ line shows how many prompt tokens were new).
 ### `run` options
 
 ```powershell
-.\build\ramyainfer.exe run -m models\Qwen3-0.6B-Q8_0.packed [options]
+.\build\ramyainfer.exe run -m models\Qwen3.5-0.8B-Q8_0.packed [options]
 ```
 
 | Flag | Default | Description |
@@ -228,6 +229,9 @@ line shows how many prompt tokens were new).
 | `--isa <tier>` | `auto` | `auto`, `avx_vnni`, `avx2`, `scalar` |
 | `--speculate` | off | lossless SuffixDecoding / MTP speculation (output identical to off) |
 | `--temp <T>`, `--top-k`, `--top-p`, `--min-p`, `--seed` | `0` (greedy) / 40 / 0.95 / 0.05 / 0 | sampling; the draw for each position depends only on `(seed, position)`, so `--speculate` stays identical when sampling |
+| `--repeat-penalty`, `--dry-multiplier`, ... | off | repetition control, see [Stopping repetition](#stopping-repetition) |
+| `--json-schema '<schema>'` / `--json-schema-file <f>` | off | output must be JSON matching the schema (`'{}'` = any JSON) |
+| `--grammar '<gbnf>'` / `--grammar-file <f>` | off | output must match a GBNF grammar (llama.cpp's format) |
 | `--mem-mode <m>` | `auto` | `qwen35`: `ram`, `hybrid` (pin prefix, map the rest), `stream` (IoRing double-buffered) |
 | `--gpu <mode>` | `auto` | `auto`, `cuda` (NVIDIA), `vk` (Vulkan), `off` |
 | `--moe-cache-mb <N>` / `--moe-cache-slots <N>` | auto | MoE expert-cache size |
@@ -236,6 +240,37 @@ line shows how many prompt tokens were new).
 | `--no-mtp` / `--mtp-steps <N>` | MTP on, 3 | `qwen35` models with a NextN head |
 | `--loop-adapter <file>` `--loop T` `--loop-cd w` `--mtp-head <file>` | off | Looped Qwen3.8-27B adapter, see README |
 | `--profile` | off | per-stage timing |
+
+### Stopping repetition
+
+Small models sometimes repeat themselves. These options push them away from it. All are off by default and work in
+`run`, `chat` and the server (as JSON fields with `_` instead of `-`, e.g. `"repeat_penalty": 1.1`).
+
+| Option | Typical value | What it does |
+| :--- | :--- | :--- |
+| `--repeat-penalty <x>` | 1.1 | makes any word from the last `--repeat-last-n` (64) tokens less likely |
+| `--presence-penalty <x>` / `--frequency-penalty <x>` | 0.5 | OpenAI-style: a flat penalty once a word appeared / a penalty growing with each use |
+| `--dry-multiplier <x>` | 0.8 | DRY: stops the model from repeating whole phrases it already wrote, and leaves single words alone. Usually the best choice |
+| `--dry-base`, `--dry-allowed-length`, `--dry-penalty-last-n`, `--dry-sequence-breaker` | 1.75, 2, -1 (all), newline `:` `"` `*` | DRY fine-tuning, same meaning as in llama.cpp |
+
+Penalties keep `--speculate` lossless: the output with speculation on is identical to the output with it off.
+
+### Forcing JSON output
+
+`--json-schema` makes the model's reply valid JSON with exactly the fields you ask for. Words that would break the
+format are never picked:
+
+Save the shape you want in a file, e.g. `person.json`:
+`{"type":"object","properties":{"name":{"type":"string"},"age":{"type":"integer"}},"required":["name","age"]}`, then:
+
+```powershell
+.\build\ramyainfer.exe chat -m models\Qwen3.5-2B-Q8_0.packed --json-schema-file person.json
+```
+
+Supported schema parts: `type` (object, array, string, integer, number, boolean, null), `properties`, `required`,
+`additionalProperties`, `items`, `prefixItems`, `minItems`/`maxItems`, `enum`, `const`, `anyOf`/`oneOf`/`allOf`, local
+`$ref`, `minLength`/`maxLength`, `format` `date`/`time`/`date-time`/`uuid`. `pattern` and number ranges are ignored. For anything else write a GBNF grammar (`--grammar`). When thinking is on,
+the thinking is free text and the rule starts after it.
 
 ### `bench` options
 
@@ -259,9 +294,14 @@ Options: `--host` (default `127.0.0.1`), `--port` (8080), `--ctx`, `-t`, `--gpu`
 | `GET /` | llama.cpp's chat web UI (prebuilt, `third_party/llama-ui`, served gzipped); `GET /lite`: our small page |
 | `GET /health`, `GET /v1/models`, `GET /props` | liveness; model id (`--alias` renames it); llama-server-style props: context size, `chat_template`, `chat_template_caps` (Inkling lists effort levels), plus `chat_format`, `architecture`, `description` |
 | `GET /slots` | one slot; `is_processing` while a reply is generated |
-| `POST /v1/chat/completions` | `messages`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `max_tokens` / `max_completion_tokens`, `stop`, `stream`, `stream_options.include_usage`. Thinking: `reasoning_effort` (`none`, `low`, `medium`, `high`) or `chat_template_kwargs.enable_thinking` / `enable_thinking`. Default = the model template's default (Qwen3: on, Qwen3.5: off, Inkling: high). |
+| `POST /v1/chat/completions` | `messages`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `max_tokens` / `max_completion_tokens`, `stop`, `stream`, `stream_options.include_usage`. Thinking: `reasoning_effort` (`none`, `low`, `medium`, `high`) or `chat_template_kwargs.enable_thinking` / `enable_thinking`. Default = the model template's default (Qwen3.5: off; Qwen3, Qwen3.6, Bonsai: on — Bonsai at its xhigh effort; Inkling: high). |
 | `POST /v1/completions` | raw `prompt`, same sampling fields |
+| JSON output (both endpoints above) | `response_format: {"type": "json_object"}` (any JSON object), `{"type": "json_object", "schema": {...}}` or `{"type": "json_schema", "json_schema": {"schema": {...}}}` (OpenAI), `json_schema` / `grammar` (llama-server) |
+| Repetition (both endpoints above) | `repeat_penalty`, `repeat_last_n`, `presence_penalty`, `frequency_penalty`, `dry_multiplier`, `dry_base`, `dry_allowed_length`, `dry_penalty_last_n`, `dry_sequence_breakers` |
+| Token probabilities (both endpoints above) | chat: `"logprobs": true, "top_logprobs": n`; completions: `"logprobs": n`; `n` ≤ 20 (`n_probs` also works). Returned in OpenAI's format: how sure the model was of each answer token (`logprob`, the log of its probability under the model, before penalties and temperature) and the `n` alternatives it considered. Thinking tokens are left out |
+| Function calling (chat) | `tools` (OpenAI format), `tool_choice` (`auto`, or `none` to leave the tools out). See [Letting the model call your functions](#letting-the-model-call-your-functions) |
 | `POST /tokenize`, `POST /detokenize` | `{"content": "..."}` ↔ `{"tokens": [...]}` |
+| `POST /apply-template` | a chat request's `messages` (and `tools`) → `{"prompt": "..."}`: the exact text the model sees |
 | `POST /v1/chat/completions/control` | `{"id": "...", "action": "reasoning_end"}`: the reply being generated stops thinking and answers (the web UI's "Skip reasoning") |
 | `DELETE /v1/stream` | stops the reply being generated (the web UI's Stop) |
 
@@ -272,10 +312,54 @@ timings, and `"return_progress": true` adds `prompt_progress` (llama-server exte
 put back into the prompt so the conversation prefix matches what was generated and the KV cache is reused.
 
 Replies are generated one at a time (other requests are answered meanwhile); closing the connection stops
-generation. `tools` / function calling is not supported: `tools` in a request is ignored. There is no authentication: keep the
+generation. There is no authentication: keep the
 default `127.0.0.1` unless you trust the network (`--host 0.0.0.0` exposes it to the whole network).
 
 Any OpenAI-compatible app can use it with base URL `http://127.0.0.1:8080/v1` and any API key.
+
+### Letting the model call your functions
+
+Give the model a list of functions (`tools`) and it can answer with a request to call one instead of text. Your
+program runs the function and sends the result back; the model then answers using it. This is how agents, coding
+assistants and "search the web" features work.
+
+```python
+from openai import OpenAI
+client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="none")
+tools = [{"type": "function", "function": {
+    "name": "get_weather", "description": "Current weather for a city.",
+    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}]
+messages = [{"role": "user", "content": "Is it raining in Paris?"}]
+reply = client.chat.completions.create(model="local", messages=messages, tools=tools).choices[0].message
+call = reply.tool_calls[0]                     # get_weather {"city": "Paris"}
+messages += [reply, {"role": "tool", "tool_call_id": call.id, "content": "light rain, 14 C"}]
+print(client.chat.completions.create(model="local", messages=messages, tools=tools).choices[0].message.content)
+```
+
+The reply has `finish_reason: "tool_calls"` and `message.tool_calls` (`arguments` is JSON text, as in OpenAI's
+API); when streaming, each call arrives whole in one chunk's `delta.tool_calls`. A model may call several functions
+at once, and with thinking on it thinks first. The prompt is written exactly as each model's own chat template does
+(checked character by character against the templates of Qwen3.5, Qwen3.6, Ternary Bonsai and Inkling 2), including
+the thinking of earlier steps of the same task, Bonsai's reasoning-effort line and Qwen3.6's `developer` messages.
+Older Qwen3 models use their JSON call format. Also works through the Ollama API.
+
+### Using it in place of Ollama
+
+The server also speaks Ollama's API, so apps written for Ollama (Open WebUI, Continue, the `ollama` Python and
+JavaScript libraries, ...) work unchanged. Start it on Ollama's port:
+
+```powershell
+.\build\ramyainfer.exe serve -m models\Qwen3.5-4B-Q4_K_M.packed --port 11434
+```
+
+| Endpoint | Notes |
+| :--- | :--- |
+| `POST /api/chat` | `messages`, `stream` (default true, one JSON object per line), `think` (`true`/`false` or `"low"`/`"medium"`/`"high"`), `format` (`"json"` or a JSON schema), `options` (`temperature`, `top_p`, `top_k`, `min_p`, `seed`, `num_predict`, `stop`, `repeat_penalty`, `repeat_last_n`, `presence_penalty`, `frequency_penalty`), `logprobs` + `top_logprobs`, `tools` (calls come back in `message.tool_calls`; send results as `{"role": "tool", "tool_name": ..., "content": ...}`) |
+| `POST /api/generate` | `prompt`, `system`, `raw`, plus the fields above; the reply is in `response`, thinking in `thinking` |
+| `GET /api/tags`, `GET /api/ps`, `POST /api/show`, `GET /api/version` | the one loaded model, its size, quantization, template and context length |
+
+The `model` field is ignored: the loaded model answers. `/api/pull`, `/api/embed` and the other model-management
+endpoints return 501.
 
 ## Model files: `.gguf` and `.packed`
 
@@ -284,10 +368,10 @@ kernels stream without gathers. They load faster. `run` and `bench` create the `
 automatically the first time; `chat`/`web`/`serve` load a `.gguf` directly too.
 
 ```powershell
-.\build\ramyainfer.exe pack models\Qwen3-0.6B-Q8_0.gguf            # sibling .packed, original untouched
-.\build\ramyainfer.exe pack --inplace models\Qwen3-0.6B-Q8_0.gguf  # in place, crash-safe journal (not for PTQ1_0, K-quant or MoE models)
-.\build\ramyainfer.exe unpack models\Qwen3-0.6B-Q8_0.packed restored.gguf   # byte-identical GGUF (SHA-256 checked)
-.\build\ramyainfer.exe inspect models\Qwen3-0.6B-Q8_0.gguf
+.\build\ramyainfer.exe pack models\Qwen3.5-0.8B-Q8_0.gguf            # sibling .packed, original untouched
+.\build\ramyainfer.exe pack --inplace models\Qwen3.5-0.8B-Q8_0.gguf  # in place, crash-safe journal (not for PTQ1_0, K-quant or MoE models)
+.\build\ramyainfer.exe unpack models\Qwen3.5-0.8B-Q8_0.packed restored.gguf   # byte-identical GGUF (SHA-256 checked)
+.\build\ramyainfer.exe inspect models\Qwen3.5-0.8B-Q8_0.packed
 ```
 
 > PQ2_0 (Ternary Bonsai) panels use the bit-plane layout `P_ROWPANEL8_PQ2PL` since 2026-12-01; an older Bonsai
@@ -303,8 +387,9 @@ automatically the first time; `chat`/`web`/`serve` load a `.gguf` directly too.
 
 ## Running the verification suites
 
-The suites expect models in `models\` (or `$RI_MODELS_DIR` on Linux): `Qwen3-0.6B-Q8_0.gguf` and its `.packed` for the
-Slice 1–2 suites, plus Qwen3.5 / Bonsai / MoE models for `test_slice3 --real`.
+The suites expect models in `models\` (or `$RI_MODELS_DIR` on Linux): `Qwen3.5-0.8B-Q8_0.packed` for the Slice 1–2,
+feature and chat suites (`ramyainfer pull qwen3.5-0.8b`, then `ramyainfer pack`), plus Qwen3.5 / Bonsai / MoE models
+for `test_slice3 --real`. Suites skip the tests whose model is missing.
 
 ```powershell
 .\build\test_slice1.exe          # hardware probe, 0% idle CPU, IoRing, MemoryGovernor, .packed SHA-256, 1000 crash trials
@@ -315,17 +400,19 @@ Slice 1–2 suites, plus Qwen3.5 / Bonsai / MoE models for `test_slice3 --real`.
 .\build\test_inkling2.exe        # Inkling2 looped SWA/full attention, ShortConv, NVFP4/Q5_K/Q8_0, MoE cache
 .\build\test_slice4.exe          # Vulkan compute (F32 + Q8_0 panels, chunking, GPU vs CPU)
 .\build\test_cuda.exe            # NVIDIA only: CUDA kernels and whole-model GPU decode vs CPU
+.\build\test_features.exe        # penalties + DRY, GBNF / JSON Schema, logprobs; lossless with speculation
+.\build\test_chat.exe            # tool-call parsing, template rendering, thinking / answer / tool-call splitting
 ```
 
 GitHub Actions (`.github/workflows/build.yml`) builds Windows and Linux on every push and runs the kernel suites,
-the Qwen3-0.6B suites and a chat/server smoke test. Pushing a tag `v*` publishes the release downloads.
+the Qwen3.5-0.8B suites and a chat/server smoke test. Pushing a tag `v*` publishes the release downloads.
 
 ## Performance tips
 
 1. **Keep `-t 0`** (the default). On Intel 12th–14th gen laptops 4 P-cores alone cannot saturate dual-channel DDR5;
    auto mode adds E-cores during large matmuls and keeps them idle otherwise.
 2. **Plug in the charger.** Thin laptops throttle heavily on battery or in quiet/eco power modes.
-3. **Models larger than RAM** (Qwen3-30B-A3B, Inkling 2 Mini, Qwen3.6-35B-A3B on 16 GB): decode speed depends on the
+3. **Models larger than RAM** (Inkling 2 Mini, Qwen3.6-35B-A3B on 16 GB): decode speed depends on the
    SSD and on what is already cached; the first answers are slower than later ones. Close other large programs.
 4. **Optional 2 MiB large pages:** grant your account "Lock pages in memory" (`secpol.msc`) and sign in again; weight
    memory then uses `MEM_LARGE_PAGES` automatically.

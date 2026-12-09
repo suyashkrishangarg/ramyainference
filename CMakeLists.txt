@@ -43,6 +43,7 @@ add_library(winfer_core STATIC
     src/core/safetensors.cpp
     src/core/thread_pool.cpp
     src/core/sampling.cpp
+    src/core/grammar.cpp
     src/core/packed_format.cpp
     $<IF:$<BOOL:${WIN32}>,src/win32_io/io_engine.cpp,src/win32_io/io_engine_posix.cpp>
     $<$<NOT:$<BOOL:${WIN32}>>:src/platform/posix_win32.cpp>
@@ -137,3 +138,10 @@ target_link_libraries(test_slice4 PRIVATE winfer_core)
 
 add_executable(test_cuda tests/test_cuda.cpp)
 target_link_libraries(test_cuda PRIVATE winfer_core)
+
+add_executable(test_features tests/test_features.cpp)
+target_link_libraries(test_features PRIVATE winfer_core)
+
+add_executable(test_chat tests/test_chat.cpp src/app/engine.cpp)
+target_include_directories(test_chat PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_chat PRIVATE winfer_core)

@@ -267,6 +267,11 @@ int run_chat(const ChatOptions& co) {
         }
         const size_t max_new = (std::min)(static_cast<size_t>(co.max_tokens), static_cast<size_t>(ctx) - ids.size() - 1);
 
+        // With a grammar, the thinking stays free text; the grammar starts with the answer.
+        if (sp.grammar)
+            sp.grammar_trigger = reasoning == Reasoning::Off
+                                     ? std::vector<int32_t>{}
+                                     : tok.encode(style == ChatStyle::Inkling ? "<|content_text|>" : "</think>", true);
         ReplyParser parser(style, reasoning);
         std::vector<int32_t> generated;
         bool in_think_shown = false;
@@ -333,6 +338,11 @@ int cmd_chat(int argc, char** argv, ChatOptions co) {
         else if (a == "--top-p") co.sampling.top_p = static_cast<float>(std::atof(next()));
         else if (a == "--min-p") co.sampling.min_p = static_cast<float>(std::atof(next()));
         else if (a == "--seed") { co.sampling.seed = std::strtoull(next(), nullptr, 10); co.seed_given = true; }
+        else if (a.rfind("--", 0) == 0 && i + 1 < argc && apply_sampling_flag(a, argv[i + 1], co.sampling)) ++i;
+        else if (std::string gerr; const int gr = apply_grammar_flag(a, i + 1 < argc ? argv[i + 1] : nullptr, co.sampling, gerr)) {
+            if (gr < 0) { std::fprintf(stderr, "%s\n", gerr.c_str()); return 1; }
+            ++i;
+        }
         else if (a == "--speculate") co.engine.speculate = true;
         else if (a == "--no-color") co.color = false;
         else if (a == "--stats") co.show_stats = true;
@@ -341,7 +351,10 @@ int cmd_chat(int argc, char** argv, ChatOptions co) {
             std::printf("ramyainfer chat [-m model] [--think off|low|medium|high] [--system \"instructions\"]\n"
                         "                [--temp 0.7] [--top-p 0.8] [--top-k 20] [--min-p 0] [--seed N] [-n 2048]\n"
                         "                [--ctx 4096] [-t threads] [--gpu auto|cuda|vk|off] [--stats] [--no-color]\n"
-                        "Without -m it uses the model in the 'models' folder (or asks which one).\n");
+                        "Without -m it uses the model in the 'models' folder (or asks which one).\n"
+                        "Repetition control:\n%s"
+                        "Every reply as JSON: --json-schema JSON | --json-schema-file F | --grammar GBNF | --grammar-file F\n",
+                        kSamplingFlagsHelp);
             return 0;
         } else {
             std::fprintf(stderr, "Unknown option '%s' (see: ramyainfer chat --help)\n", a.c_str());
