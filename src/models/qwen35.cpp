@@ -822,13 +822,31 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
         loop_ = std::move(la);
     }
 
+    lora_ = LoraSet{};
+    if (!cfg.loras.empty()) {
+        LoraModelDims ld;
+        ld.n_layer = cfg_.n_layer;
+        ld.full_attn_interval = cfg_.full_attn_interval > 0 ? cfg_.full_attn_interval : 1;
+        if (cfg_.ssm_n_group > 0) {
+            ld.n_hk = cfg_.ssm_n_group;
+            ld.v_rep = cfg_.ssm_dt_rank / cfg_.ssm_n_group;
+            ld.head_dim = cfg_.ssm_d_state;
+        }
+        auto ls = load_loras(cfg.loras, ld);
+        if (!ls) return ls.error();
+        lora_ = std::move(*ls);
+        std::fprintf(stderr, "[lora] %.1fM parameters\n%s\n", lora_.params / 1e6, lora_.summary.c_str());
+    }
+
     // MemoryGovernor tier planning
     auto snap = gov_.sample();
     const uint32_t max_ctx = (std::min)(cfg.max_context, cfg_.max_seq_model);
     run_cfg_.max_context = max_ctx;
 
-    kv_layer_elems_ = static_cast<size_t>(cfg_.n_head_kv) * max_ctx * cfg_.head_dim;
-    const size_t kv_bytes = static_cast<size_t>(align_up_u64(2ull * n_kv_layers_ * kv_layer_elems_ * sizeof(uint16_t), 4096));
+    kv_type_ = (cfg_.head_dim % 32 == 0) ? cfg.kv_cache_type : KvCacheType::BF16;
+    kv_row_bytes_ = kv_row_bytes(kv_type_, cfg_.head_dim);
+    kv_layer_bytes_ = static_cast<size_t>(cfg_.n_head_kv) * max_ctx * kv_row_bytes_;
+    const size_t kv_bytes = static_cast<size_t>(align_up_u64(2ull * n_kv_layers_ * kv_layer_bytes_, 4096));
     recr_s_layer_elems_ = static_cast<size_t>(cfg_.ssm_dt_rank) * cfg_.ssm_d_state * cfg_.ssm_d_state;
     recr_conv_layer_elems_ = static_cast<size_t>(cfg_.ssm_conv_kernel - 1) * cfg_.ssm_conv_channels;
     const size_t state_bytes = static_cast<size_t>(align_up_u64(
@@ -866,7 +884,7 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
                                    is_kquant(output_w_.type) && cfg.mem_mode == Qwen35MemMode::HybridMap;
     // Dense Qwen3 / hybrid Qwen3.5 whole-model / prefix-VRAM CUDA decoder (active in --gpu auto and --gpu cuda).
     const bool cuda_common_ok = (cfg.gpu_mode == vk::GpuMode::Auto || cfg.gpu_mode == vk::GpuMode::Cuda) &&
-                                !use_mtp && !loop_ && !cuda_kq_placement &&
+                                !use_mtp && !loop_ && lora_.layers.empty() && !cuda_kq_placement &&
                                 cfg.mem_mode != Qwen35MemMode::HybridMap &&
                                 cfg.mem_mode != Qwen35MemMode::StreamIoRing;
     const bool cuda_dense_dec_try = cuda_common_ok && cfg_.arch == "qwen3" && !cfg_.moe && !cfg_.tied_embeddings &&
@@ -1092,7 +1110,7 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
             }
         }
     }
-    const size_t cpu_kv_bytes = static_cast<size_t>(align_up_u64(2ull * n_kv_layers_ * kv_layer_elems_ * sizeof(uint16_t), 4096));
+    const size_t cpu_kv_bytes = static_cast<size_t>(align_up_u64(2ull * n_kv_layers_ * kv_layer_bytes_, 4096));
     const size_t cpu_state_bytes = static_cast<size_t>(align_up_u64(
         static_cast<uint64_t>(n_recr_layers_) * (recr_s_layer_elems_ + recr_conv_layer_elems_) * sizeof(float), 4096));
     const uint64_t eff_fixed_rw = cpu_kv_bytes + cpu_state_bytes;
@@ -1190,8 +1208,8 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
         auto ka_r = gov_.alloc_hot_arena(cpu_kv_bytes, false);
         if (!ka_r) return ka_r.error();
         kv_arena_ = *ka_r;
-        k_cache_ = static_cast<uint16_t*>(kv_arena_.base);
-        v_cache_ = k_cache_ + static_cast<size_t>(n_kv_layers_) * kv_layer_elems_;
+        k_cache_ = static_cast<uint8_t*>(kv_arena_.base);
+        v_cache_ = k_cache_ + static_cast<size_t>(n_kv_layers_) * kv_layer_bytes_;
     } else {
         k_cache_ = v_cache_ = nullptr;
     }
@@ -1634,6 +1652,23 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
             }
         }
     }
+    for (uint32_t il = 0; il < lora_.layers.size(); ++il) {
+        // User LoRAs: every adapted projection must match the model's tensor shapes.
+        const LoraLayer& ul = lora_.layers[il];
+        if (!ul.any()) continue;
+        const auto& L = layers_[il];
+        using T = LoopLoraTarget;
+        auto chk = [&](T t, const Qwen35TensorRef& w) {
+            const LoraWeights& l = ul.w[size_t(t)];
+            return !l.present() || (w.bytes > 0 && l.in == w.cols && l.out == w.rows);
+        };
+        if (L.is_moe && (ul.w[size_t(T::Gate)].present() || ul.w[size_t(T::Up)].present() || ul.w[size_t(T::Down)].present()))
+            return fail("LoRA: blk." + std::to_string(il) + " is a mixture-of-experts layer; only its attention can be adapted");
+        const bool ok = chk(T::Qkv, L.attn_qkv) && chk(T::Z, L.attn_gate) && chk(T::Alpha, L.ssm_alpha) && chk(T::Beta, L.ssm_beta) &&
+                        chk(T::SsmOut, L.ssm_out) && chk(T::Q, L.attn_q) && chk(T::K, L.attn_k) && chk(T::V, L.attn_v) &&
+                        chk(T::O, L.attn_output) && (L.is_moe || (chk(T::Gate, L.ffn_gate) && chk(T::Up, L.ffn_up) && chk(T::Down, L.ffn_down)));
+        if (!ok) return fail("LoRA shapes do not match blk." + std::to_string(il) + " of this model (is it for another model?)");
+    }
     loaded_ = true;
     load_stats_.load_ms = qpc_now_ms(qpf) - t_load0;
     return {};
@@ -1755,7 +1790,8 @@ bool Qwen35Model::recr_on_cpu() const {
 
 namespace {
 
-constexpr char kStateMagic[8] = {'R', 'I', 'S', 'T', 'A', 'T', 'E', '1'};
+constexpr char kStateMagic[8] = {'R', 'I', 'S', 'T', 'A', 'T', 'E', '1'}; // BF16 cache; '8' / '4' = q8_0 / q4_0
+inline char state_magic_tail(KvCacheType t) { return t == KvCacheType::Q8_0 ? '8' : t == KvCacheType::Q4_0 ? '4' : '1'; }
 
 // What a state file must match: the shape of every cached tensor and the model file's size.
 struct StateHeader {
@@ -1787,6 +1823,7 @@ Result<std::string> Qwen35Model::serialize_state(bool allow_images) const {
         if (t < 0 && !allow_images) return fail("conversations with images cannot be saved yet");
     StateHeader h{};
     std::memcpy(h.magic, kStateMagic, sizeof(kStateMagic));
+    h.magic[7] = state_magic_tail(kv_type_);
     std::error_code ec;
     h.model_bytes = static_cast<uint64_t>(std::filesystem::file_size(packed_path_, ec));
     h.vocab = cfg_.vocab_size;
@@ -1800,21 +1837,21 @@ Result<std::string> Qwen35Model::serialize_state(bool allow_images) const {
     h.n_tokens = state_tokens_.size();
     h.ckpt_pos = (ckpt_pos_ > 0 && ckpt_pos_ <= state_tokens_.size()) ? ckpt_pos_ : 0;
     const size_t max_ctx = run_cfg_.max_context;
-    const size_t D = cfg_.head_dim, n = state_tokens_.size();
+    const size_t n = state_tokens_.size();
     const size_t recr_s = static_cast<size_t>(n_recr_layers_) * recr_s_layer_elems_;
     const size_t recr_c = static_cast<size_t>(n_recr_layers_) * recr_conv_layer_elems_;
     std::string out;
-    out.reserve(sizeof(h) + n * sizeof(int32_t) + 2 * n_kv_layers_ * cfg_.n_head_kv * n * D * sizeof(uint16_t) +
+    out.reserve(sizeof(h) + n * sizeof(int32_t) + 2 * n_kv_layers_ * cfg_.n_head_kv * n * kv_row_bytes_ +
                 (h.ckpt_pos ? 2 : 1) * (recr_s + recr_c) * sizeof(float));
     auto put = [&](const void* p, size_t bytes) { out.append(static_cast<const char*>(p), bytes); };
     put(&h, sizeof(h));
     put(state_tokens_.data(), n * sizeof(int32_t));
     // KV: [layer][kv_head][pos][head_dim]; only the positions in use.
-    for (const uint16_t* cache : {k_cache_, v_cache_}) {
+    for (const uint8_t* cache : {k_cache_, v_cache_}) {
         if (!cache) continue;
         for (size_t l = 0; l < n_kv_layers_; ++l)
             for (size_t kh = 0; kh < cfg_.n_head_kv; ++kh)
-                put(cache + l * kv_layer_elems_ + kh * max_ctx * D, n * D * sizeof(uint16_t));
+                put(cache + l * kv_layer_bytes_ + kh * max_ctx * kv_row_bytes_, n * kv_row_bytes_);
     }
     if (recr_s_curr_) put(recr_s_curr_, recr_s * sizeof(float));
     if (recr_conv_) put(recr_conv_, recr_c * sizeof(float));
@@ -1836,7 +1873,10 @@ Result<size_t> Qwen35Model::deserialize_state(std::string_view blob, bool allow_
         return true;
     };
     StateHeader h{};
-    if (!get(&h, sizeof(h)) || std::memcmp(h.magic, kStateMagic, sizeof(kStateMagic)) != 0) return fail("not a ramyainfer state file");
+    if (!get(&h, sizeof(h)) || std::memcmp(h.magic, kStateMagic, 7) != 0) return fail("not a ramyainfer state file");
+    if (h.magic[7] != state_magic_tail(kv_type_))
+        return fail(std::string("this state was saved with a different cache type (now: --cache-type ") +
+                    kv_cache_type_name(kv_type_) + ")");
     std::error_code ec;
     const uint64_t model_bytes = static_cast<uint64_t>(std::filesystem::file_size(packed_path_, ec));
     if (h.model_bytes != model_bytes || h.vocab != cfg_.vocab_size || h.n_embd != cfg_.n_embd ||
@@ -1855,13 +1895,13 @@ Result<size_t> Qwen35Model::deserialize_state(std::string_view blob, bool allow_
         if ((t < 0 && !allow_images) || (t >= 0 && static_cast<uint32_t>(t) >= cfg_.vocab_size))
             return fail("corrupt state file (token id)");
     const size_t max_ctx = run_cfg_.max_context;
-    const size_t D = cfg_.head_dim, n = toks.size();
+    const size_t n = toks.size();
     bool ok = true;
-    for (uint16_t* cache : {k_cache_, v_cache_}) {
+    for (uint8_t* cache : {k_cache_, v_cache_}) {
         if (!cache) continue;
         for (size_t l = 0; l < n_kv_layers_; ++l)
             for (size_t kh = 0; kh < cfg_.n_head_kv; ++kh)
-                ok = ok && get(cache + l * kv_layer_elems_ + kh * max_ctx * D, n * D * sizeof(uint16_t));
+                ok = ok && get(cache + l * kv_layer_bytes_ + kh * max_ctx * kv_row_bytes_, n * kv_row_bytes_);
     }
     if (recr_s_curr_) ok = ok && get(recr_s_curr_, static_cast<size_t>(n_recr_layers_) * recr_s_layer_elems_ * sizeof(float));
     if (recr_conv_) ok = ok && get(recr_conv_, static_cast<size_t>(n_recr_layers_) * recr_conv_layer_elems_ * sizeof(float));
@@ -1977,6 +2017,7 @@ void Qwen35Model::run_gdn_layer(uint32_t il, size_t M, bool deferred_verify, con
     const size_t S = cfg_.ssm_d_state;
     const size_t rep = Hv / Hk;
     const int32_t lr = recr_slot(il);
+    set_layer_lora(il);
 
     gdn_qkv_mixed_.resize(M * C);
     gdn_z_.resize(M * Di);
@@ -2017,8 +2058,9 @@ void Qwen35Model::run_gdn_layer(uint32_t il, size_t M, bool deferred_verify, con
         float* qkv_outs[2]{gdn_qkv_mixed_.data(), gdn_z_.data()};
         matmul_qweight_multi(jit_, pool_, qkv_ws, qkv_outs, 2, q8_act_, gpu_.get(), st_w);
     }
-    if (cur_lada_) { // looped-depth LoRAs on the routing projections (input: primal normed hidden)
+    if (any_lora()) { // LoRAs on the input projections (input: primal normed hidden)
         loop_lora(LoopLoraTarget::Qkv,   norm_buf_.data(), E, gdn_qkv_mixed_.data(), C, M);
+        loop_lora(LoopLoraTarget::Z,     norm_buf_.data(), E, gdn_z_.data(), Di, M);
         loop_lora(LoopLoraTarget::Alpha, norm_buf_.data(), E, gdn_alpha_.data(), Hv, M);
         loop_lora(LoopLoraTarget::Beta,  norm_buf_.data(), E, gdn_beta_.data(), Hv, M);
     }
@@ -2118,7 +2160,7 @@ void Qwen35Model::run_gdn_layer(uint32_t il, size_t M, bool deferred_verify, con
                                L.ssm_out.gdn_v_perm ? Hk : 0,
                                L.ssm_out.gdn_v_perm ? rep : 0);
     matmul_qweight(jit_, pool_, L.ssm_out, q8_act_, residual_.data(), gpu_.get(), st_w);
-    if (cur_lada_) loop_lora(LoopLoraTarget::SsmOut, gdn_out_.data(), Di, residual_.data(), E, M);
+    if (any_lora()) loop_lora(LoopLoraTarget::SsmOut, gdn_out_.data(), Di, residual_.data(), E, M);
     add_inplace_avx2(&pool_, hidden_.data(), residual_.data(), M * E);
 }
 
@@ -2132,6 +2174,7 @@ void Qwen35Model::run_full_attn_layer(uint32_t il, size_t M, uint32_t pos0, bool
     const size_t kv_dim = Hkv * D;
     const int32_t kvi = kv_slot(il);
     const bool gated = (L.attn_q.rows == 2 * q_dim); // qwen35 output-gated attention vs plain qwen3
+    set_layer_lora(il);
 
     // Assume caller already ran attn_norm into norm_buf_ unless called directly for non-normed input?
     // Wait: both main layer loop AND MTP normalize hidden_ -> norm_buf_ BEFORE calling!
@@ -2161,7 +2204,7 @@ void Qwen35Model::run_full_attn_layer(uint32_t il, size_t M, uint32_t pos0, bool
         matmul_f16_rowpanel8(pool_, reinterpret_cast<const uint16_t*>(L.attn_v.ptr),
                              norm_buf_.data(), v_buf_.data(), M, E, kv_dim);
     }
-    if (cur_lada_) {
+    if (any_lora()) {
         if (!kv_only) loop_lora(LoopLoraTarget::Q, norm_buf_.data(), E, q_full_buf_.data(), L.attn_q.rows, M);
         loop_lora(LoopLoraTarget::K, norm_buf_.data(), E, k_buf_.data(), kv_dim, M);
         loop_lora(LoopLoraTarget::V, norm_buf_.data(), E, v_buf_.data(), kv_dim, M);
@@ -2170,8 +2213,9 @@ void Qwen35Model::run_full_attn_layer(uint32_t il, size_t M, uint32_t pos0, bool
     const float* qn_w = reinterpret_cast<const float*>(L.attn_q_norm.ptr);
     const float* kn_w = reinterpret_cast<const float*>(L.attn_k_norm.ptr);
     const size_t max_ctx = run_cfg_.max_context;
-    uint16_t* kc_layer = k_cache_ + static_cast<size_t>(kvi) * kv_layer_elems_;
-    uint16_t* vc_layer = v_cache_ + static_cast<size_t>(kvi) * kv_layer_elems_;
+    uint8_t* kc_layer = k_cache_ + static_cast<size_t>(kvi) * kv_layer_bytes_;
+    uint8_t* vc_layer = v_cache_ + static_cast<size_t>(kvi) * kv_layer_bytes_;
+    const size_t rb = kv_row_bytes_;
 
     // With images in the prompt: text uses its shifted position; image tokens rotate each frequency pair by the
     // time, row or column position, interleaved pair by pair (pair i: i % 3 == 0 -> t, 1 -> h, 2 -> w, within the
@@ -2228,8 +2272,15 @@ void Qwen35Model::run_full_attn_layer(uint32_t il, size_t M, uint32_t pos0, bool
 
             const size_t pos = pos0 + t;
             for (size_t kvh = 0; kvh < Hkv; ++kvh) {
-                store_bf16_row_avx2(kt + kvh * D, kc_layer + (kvh * max_ctx + pos) * D, D);
-                store_bf16_row_avx2(vt + kvh * D, vc_layer + (kvh * max_ctx + pos) * D, D);
+                uint8_t* kd = kc_layer + (kvh * max_ctx + pos) * rb;
+                uint8_t* vd = vc_layer + (kvh * max_ctx + pos) * rb;
+                if (kv_type_ == KvCacheType::BF16) {
+                    store_bf16_row_avx2(kt + kvh * D, reinterpret_cast<uint16_t*>(kd), D);
+                    store_bf16_row_avx2(vt + kvh * D, reinterpret_cast<uint16_t*>(vd), D);
+                } else {
+                    kv_store_row(kv_type_, kt + kvh * D, kd, D);
+                    kv_store_row(kv_type_, vt + kvh * D, vd, D);
+                }
             }
         }
     };
@@ -2244,11 +2295,26 @@ void Qwen35Model::run_full_attn_layer(uint32_t il, size_t M, uint32_t pos0, bool
     if (kv_only) return;
 
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(D));
-    if (M == 1) {
-        attn_decode_chunked_avx2(pool_, q_buf_.data(), kc_layer, vc_layer, attn_out_buf_.data(),
+    if (kv_type_ != KvCacheType::BF16) {
+        if (M <= 16) { // decode and speculative verification: read the quantized rows directly
+            attn_quant_small(pool_, kv_type_, q_buf_.data(), kc_layer, vc_layer, attn_out_buf_.data(),
+                             M, pos0, H, Hkv, D, max_ctx, attn_scale);
+        } else { // prefill: one BF16 copy of the rows in use, then the tiled prefill kernel
+            const size_t n = pos0 + M;
+            kv_deq_k_.resize(Hkv * n * D);
+            kv_deq_v_.resize(Hkv * n * D);
+            kv_dequant_bf16(pool_, kv_type_, kc_layer, Hkv, D, max_ctx, n, kv_deq_k_.data());
+            kv_dequant_bf16(pool_, kv_type_, vc_layer, Hkv, D, max_ctx, n, kv_deq_v_.data());
+            attn_prefill_avx2(pool_, q_buf_.data(), kv_deq_k_.data(), kv_deq_v_.data(), attn_out_buf_.data(),
+                              M, pos0, H, Hkv, D, n, attn_scale);
+        }
+    } else if (M == 1) {
+        attn_decode_chunked_avx2(pool_, q_buf_.data(), reinterpret_cast<const uint16_t*>(kc_layer),
+                                 reinterpret_cast<const uint16_t*>(vc_layer), attn_out_buf_.data(),
                                  H, Hkv, D, max_ctx, pos0 + 1, attn_scale, nullptr);
     } else {
-        attn_prefill_avx2(pool_, q_buf_.data(), kc_layer, vc_layer, attn_out_buf_.data(),
+        attn_prefill_avx2(pool_, q_buf_.data(), reinterpret_cast<const uint16_t*>(kc_layer),
+                          reinterpret_cast<const uint16_t*>(vc_layer), attn_out_buf_.data(),
                           M, pos0, H, Hkv, D, max_ctx, attn_scale);
     }
 
@@ -2257,7 +2323,7 @@ void Qwen35Model::run_full_attn_layer(uint32_t il, size_t M, uint32_t pos0, bool
     prepare_act_kq(act_mode_, pool_, attn_out_buf_.data(), q8_act_, M, q_dim, L.attn_output.hadamard,
                                cfg_.hdmd_block_size, signs_for(q_dim));
     matmul_qweight(jit_, pool_, L.attn_output, q8_act_, residual_.data(), gpu_.get(), st_w);
-    if (cur_lada_) loop_lora(LoopLoraTarget::O, attn_out_buf_.data(), q_dim, residual_.data(), E, M);
+    if (any_lora()) loop_lora(LoopLoraTarget::O, attn_out_buf_.data(), q_dim, residual_.data(), E, M);
     add_inplace_avx2(&pool_, hidden_.data(), residual_.data(), M * E);
 }
 
@@ -2819,6 +2885,7 @@ Result<void> Qwen35Model::run_ffn_layer(uint32_t il, size_t M) {
     const auto& L = layers_[il];
     const size_t E = cfg_.n_embd;
     const size_t F = cfg_.n_ff;
+    set_layer_lora(il);
 
     const bool st_w = (layer_groups_[il].residency != LayerResidency::StreamedIoRing);
     rmsnorm_batch_f32(pool_, hidden_.data(), reinterpret_cast<const float*>(L.post_attention_norm.ptr),
@@ -2826,13 +2893,14 @@ Result<void> Qwen35Model::run_ffn_layer(uint32_t il, size_t M) {
     prepare_act_kq(act_mode_, pool_, norm_buf_.data(), q8_act_, M, E, L.ffn_gate.hadamard,
                                cfg_.hdmd_block_size, signs_for(E));
     ffn_buf_.resize(M * F);
-    if (loop_has(LoopLoraTarget::Up)) {
+    if (loop_has(LoopLoraTarget::Up) || loop_has(LoopLoraTarget::Gate)) {
         // up = W_up x + LoRA(x), so gate and up are computed separately, then out = silu(gate) * up.
         ffn_gate_buf_.resize(M * F);
         const Qwen35TensorRef ws[2]{L.ffn_gate, L.ffn_up};
         float* outs[2]{ffn_gate_buf_.data(), ffn_buf_.data()};
         matmul_qweight_multi(jit_, pool_, ws, outs, 2, q8_act_, gpu_.get(), st_w);
         loop_lora(LoopLoraTarget::Up, norm_buf_.data(), E, ffn_buf_.data(), F, M);
+        loop_lora(LoopLoraTarget::Gate, norm_buf_.data(), E, ffn_gate_buf_.data(), F, M);
         for (size_t t = 0; t < M; ++t) vec_mul_silu_f32_avx2(ffn_buf_.data() + t * F, ffn_gate_buf_.data() + t * F, F);
     } else {
         ffn_swiglu_qweight(jit_, pool_, L.ffn_gate, L.ffn_up, q8_act_, ffn_buf_.data(), gpu_.get(), st_w);
@@ -2841,7 +2909,7 @@ Result<void> Qwen35Model::run_ffn_layer(uint32_t il, size_t M) {
     prepare_act_kq(act_mode_, pool_, ffn_buf_.data(), q8_act_, M, F, L.ffn_down.hadamard,
                                cfg_.hdmd_block_size, signs_for(F));
     matmul_qweight(jit_, pool_, L.ffn_down, q8_act_, residual_.data(), gpu_.get(), st_w);
-    if (cur_lada_) loop_lora(LoopLoraTarget::Down, ffn_buf_.data(), F, residual_.data(), E, M);
+    if (any_lora()) loop_lora(LoopLoraTarget::Down, ffn_buf_.data(), F, residual_.data(), E, M);
     add_inplace_avx2(&pool_, hidden_.data(), residual_.data(), M * E);
     return {};
 }

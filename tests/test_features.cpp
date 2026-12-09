@@ -4,13 +4,18 @@
 #include "core/grammar.hpp"
 #include "core/json_min.hpp"
 #include "core/sampling.hpp"
+#include "core/thread_pool.hpp"
+#include "jit_x86/kv_quant.hpp"
+#include "models/lora.hpp"
 #include "models/qwen35.hpp"
 #include "models/vision.hpp"
 
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -92,6 +97,195 @@ void test_dry() {
     prepare_dry_breakers(q, texts.size(), [&](int32_t t) { return texts[size_t(t)]; });
     CHECK(q.dry_breaker_tokens == std::vector<uint8_t>({0, 1, 1, 0}), "default breakers: newline and colon");
     std::printf("    PASS\n");
+}
+
+// Quantized KV cache: the attention kernel must equal plain float attention over the dequantized rows (so the only
+// difference from the BF16 cache is the rounding of the stored values), for decode and multi-token batches.
+void test_kv_quant() {
+    std::printf("[0] quantized KV cache: row round trip, attention vs float reference (causal, GQA, splits)...\n");
+    ComputePool pool;
+    CHECK(pool.init(4, PowerProfile::Performance, false).has_value(), "pool");
+    const size_t H = 8, Hkv = 2, D = 64, max_seq = 1200, gqa = H / Hkv;
+    uint64_t rng = 12345;
+    auto rnd = [&] { rng = rng * 6364136223846793005ull + 1442695040888963407ull; return float((rng >> 40) & 0xffff) / 32768.0f - 1.0f; };
+    for (KvCacheType t : {KvCacheType::Q8_0, KvCacheType::Q4_0}) {
+        const size_t rb = kv_row_bytes(t, D);
+        std::vector<uint8_t> kc(Hkv * max_seq * rb), vc(Hkv * max_seq * rb);
+        std::vector<float> kd(Hkv * max_seq * D), vd(Hkv * max_seq * D), row(D);
+        double max_rt = 0.0;
+        for (size_t r = 0; r < Hkv * max_seq; ++r) {
+            for (size_t d = 0; d < D; ++d) row[d] = rnd() * 3.0f;
+            kv_store_row(t, row.data(), &kc[r * rb], D);
+            for (size_t d = 0; d < D; ++d) row[d] = rnd();
+            kv_store_row(t, row.data(), &vc[r * rb], D);
+        }
+        // Read the rows back through the BF16 path, which the prefill uses.
+        std::vector<uint16_t> kb(Hkv * max_seq * D), vb(Hkv * max_seq * D);
+        kv_dequant_bf16(pool, t, kc.data(), Hkv, D, max_seq, max_seq, kb.data());
+        kv_dequant_bf16(pool, t, vc.data(), Hkv, D, max_seq, max_seq, vb.data());
+        auto bf = [](uint16_t h) { uint32_t u = uint32_t(h) << 16; float f; std::memcpy(&f, &u, 4); return f; };
+        for (size_t r = 0; r < Hkv * max_seq; ++r) {
+            kv_load_row(t, &kc[r * rb], &kd[r * D], D);
+            kv_load_row(t, &vc[r * rb], &vd[r * D], D);
+            for (size_t d = 0; d < D; ++d) // the BF16 copy the prefill reads is the same values, rounded to BF16
+                CHECK(std::fabs(bf(kb[r * D + d]) - kd[r * D + d]) <= std::fabs(kd[r * D + d]) / 128.0f + 1e-30f, "BF16 read-back");
+        }
+        // Round trip error of the quantization itself (sanity: Q8 ~ 1/254 of the block max, Q4 ~ 1/16).
+        {
+            std::vector<float> x(D), y(D);
+            for (size_t d = 0; d < D; ++d) x[d] = rnd();
+            std::vector<uint8_t> b(rb);
+            kv_store_row(t, x.data(), b.data(), D);
+            std::vector<uint16_t> o(D);
+            kv_dequant_bf16(pool, t, b.data(), 1, D, 1, 1, o.data());
+            for (size_t d = 0; d < D; ++d) max_rt = (std::max)(max_rt, double(std::fabs(bf(o[d]) - x[d])));
+        }
+        CHECK(max_rt < (t == KvCacheType::Q8_0 ? 0.01 : 0.15), "quantization round trip error too large");
+        for (size_t M : {size_t(1), size_t(3), size_t(16)})
+            for (size_t pos0 : {size_t(0), size_t(5), size_t(130), size_t(1000)}) {
+                std::vector<float> q(M * H * D), out(M * H * D);
+                for (float& v : q) v = rnd();
+                attn_quant_small(pool, t, q.data(), kc.data(), vc.data(), out.data(), M, pos0, H, Hkv, D, max_seq, 0.125f);
+                double maxdiff = 0.0;
+                for (size_t tok = 0; tok < M; ++tok)
+                    for (size_t h = 0; h < H; ++h) {
+                        const size_t kvh = h / gqa, n = pos0 + tok + 1;
+                        const float* qv = &q[(tok * H + h) * D];
+                        std::vector<double> sc(n);
+                        double mx = -1e300, sum = 0.0;
+                        for (size_t j = 0; j < n; ++j) {
+                            double s = 0.0;
+                            for (size_t d = 0; d < D; ++d) s += double(qv[d]) * kd[(kvh * max_seq + j) * D + d];
+                            sc[j] = s * 0.125;
+                            mx = (std::max)(mx, sc[j]);
+                        }
+                        for (size_t j = 0; j < n; ++j) { sc[j] = std::exp(sc[j] - mx); sum += sc[j]; }
+                        for (size_t d = 0; d < D; ++d) {
+                            double o = 0.0;
+                            for (size_t j = 0; j < n; ++j) o += sc[j] * vd[(kvh * max_seq + j) * D + d];
+                            maxdiff = (std::max)(maxdiff, std::fabs(o / sum - out[(tok * H + h) * D + d]));
+                        }
+                    }
+                if (maxdiff > 1e-4) std::fprintf(stderr, "%s M=%zu pos0=%zu maxdiff %g\n", kv_cache_type_name(t), M, pos0, maxdiff);
+                CHECK(maxdiff < 1e-4, "quantized attention differs from the float reference");
+            }
+        std::printf("    %s: row round trip max error %.4f, attention matches the reference (M 1/3/16, up to 1016 positions)\n",
+                    kv_cache_type_name(t), max_rt);
+    }
+    std::printf("    PASS\n");
+}
+
+// Writes a little F32 safetensors file.
+void write_safetensors(const std::filesystem::path& p, const std::vector<std::pair<std::string, std::pair<std::vector<uint64_t>, std::vector<float>>>>& ts) {
+    std::string hdr = "{";
+    uint64_t off = 0;
+    for (size_t i = 0; i < ts.size(); ++i) {
+        const auto& [name, t] = ts[i];
+        std::string shape;
+        for (size_t k = 0; k < t.first.size(); ++k) shape += (k ? "," : "") + std::to_string(t.first[k]);
+        const uint64_t n = t.second.size() * 4;
+        hdr += (i ? "," : "") + std::string("\"") + name + "\":{\"dtype\":\"F32\",\"shape\":[" + shape + "],\"data_offsets\":[" +
+               std::to_string(off) + "," + std::to_string(off + n) + "]}";
+        off += n;
+    }
+    hdr += "}";
+    while (hdr.size() % 8) hdr += ' ';
+    std::ofstream f(p, std::ios::binary);
+    const uint64_t len = hdr.size();
+    f.write(reinterpret_cast<const char*>(&len), 8);
+    f.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+    for (const auto& t : ts) f.write(reinterpret_cast<const char*>(t.second.second.data()), static_cast<std::streamsize>(t.second.second.size() * 4));
+}
+
+void test_lora() {
+    std::printf("[0b] LoRA adapters...\n");
+    ComputePool pool;
+    CHECK(pool.init(4, PowerProfile::Performance, false).has_value(), "pool");
+    // lora_apply against a double-precision reference (odd sizes, row strides wider than the rows).
+    {
+        const size_t in = 96, out = 300, R = 12, xs = 100, ys = 310;
+        LoraWeights w;
+        w.in = in; w.out = out; w.rank = R;
+        w.A.resize(R * in);
+        w.Bt.resize(R * out);
+        uint32_t seed = 7;
+        auto rnd = [&] { seed = seed * 1664525u + 1013904223u; return (static_cast<float>(seed >> 8) / 16777216.0f) - 0.5f; };
+        for (float& v : w.A) v = rnd();
+        for (float& v : w.Bt) v = rnd();
+        for (size_t M : {size_t(1), size_t(5), size_t(40)}) {
+            std::vector<float> x(M * xs), y(M * ys), y0;
+            for (float& v : x) v = rnd();
+            for (float& v : y) v = rnd();
+            y0 = y;
+            lora_apply(pool, w, x.data(), xs, y.data(), ys, M);
+            double maxd = 0.0;
+            for (size_t t = 0; t < M; ++t) {
+                for (size_t o = 0; o < ys; ++o) {
+                    double ref = y0[t * ys + o];
+                    if (o < out) {
+                        for (size_t k = 0; k < R; ++k) {
+                            double h = 0.0;
+                            for (size_t i = 0; i < in; ++i) h += double(w.A[k * in + i]) * x[t * xs + i];
+                            ref += h * w.Bt[k * out + o];
+                        }
+                    }
+                    maxd = (std::max)(maxd, std::fabs(ref - y[t * ys + o]));
+                }
+            }
+            CHECK(maxd < 1e-4, "lora_apply differs from the reference (or wrote past the row)");
+        }
+    }
+    // "file", "file:scale", "file=scale"; a Windows drive colon is not a scale.
+    {
+        LoraSpec a = parse_lora_arg("a.gguf"), b = parse_lora_arg("a.gguf:0.5"), c = parse_lora_arg("C:\\x\\a.gguf"), d = parse_lora_arg("C:\\x\\a.gguf=2");
+        CHECK(a.scale == 1.0f && a.path == L"a.gguf", "plain path");
+        CHECK(b.scale == 0.5f && b.path == L"a.gguf", "path:scale");
+        CHECK(c.scale == 1.0f && c.path == L"C:\\x\\a.gguf", "drive letter kept");
+        CHECK(d.scale == 2.0f && d.path == L"C:\\x\\a.gguf", "path=scale");
+    }
+    // A PEFT adapter on a linear-attention layer: alpha / r scaling and the value-head reorder (Hugging Face keeps
+    // a key head's value heads together, the engine tiles them).
+    {
+        namespace fs = std::filesystem;
+        const fs::path dir = fs::temp_directory_path() / "ri_lora_test";
+        fs::create_directories(dir);
+        const uint64_t E = 5, nk = 2, vr = 2, hd = 3, V = nk * vr * hd, r = 2;
+        std::vector<float> az(r * E), bz(V * r), ao(r * V), bo(E * r);
+        for (size_t i = 0; i < az.size(); ++i) az[i] = 0.1f * float(i + 1);
+        for (size_t i = 0; i < bz.size(); ++i) bz[i] = float(i);
+        for (size_t i = 0; i < ao.size(); ++i) ao[i] = float(i);
+        for (size_t i = 0; i < bo.size(); ++i) bo[i] = 0.5f * float(i);
+        const std::string pre = "base_model.model.model.layers.0.linear_attn.";
+        write_safetensors(dir / "adapter_model.safetensors", {{pre + "in_proj_z.lora_A.weight", {{r, E}, az}},
+                                                              {pre + "in_proj_z.lora_B.weight", {{V, r}, bz}},
+                                                              {pre + "out_proj.lora_A.weight", {{r, V}, ao}},
+                                                              {pre + "out_proj.lora_B.weight", {{E, r}, bo}}});
+        { std::ofstream(dir / "adapter_config.json") << "{\"peft_type\":\"LORA\",\"r\":2,\"lora_alpha\":4}"; }
+        LoraModelDims dims;
+        dims.n_layer = 4; dims.full_attn_interval = 4; dims.n_hk = nk; dims.v_rep = vr; dims.head_dim = hd;
+        auto set = load_loras({LoraSpec{dir.wstring(), 0.5f}}, dims);
+        CHECK(set.has_value(), "PEFT adapter loads");
+        const LoraWeights& z = set->layers[0].w[size_t(LoopLoraTarget::Z)];
+        const LoraWeights& o = set->layers[0].w[size_t(LoopLoraTarget::SsmOut)];
+        CHECK(z.rank == r && z.in == E && z.out == V && o.in == V && o.out == E, "PEFT shapes");
+        const float scale = 0.5f * 4.0f / 2.0f; // user scale * alpha / r
+        bool ok = true;
+        for (uint64_t rr = 0; rr < vr; ++rr)
+            for (uint64_t k = 0; k < nk; ++k)
+                for (uint64_t d = 0; d < hd; ++d) {
+                    const uint64_t tiled = (rr * nk + k) * hd + d, grouped = (k * vr + rr) * hd + d;
+                    for (uint64_t j = 0; j < r; ++j) {
+                        ok = ok && z.Bt[j * V + tiled] == scale * bz[grouped * r + j];
+                        ok = ok && o.A[j * V + tiled] == ao[j * V + grouped];
+                    }
+                }
+        CHECK(ok, "value heads reordered from grouped to tiled, scale = alpha / r");
+        CHECK(!set->layers[3].any(), "untouched layers stay empty");
+        CHECK(!load_loras({LoraSpec{dir.wstring(), 1.0f}}, LoraModelDims{4, 1, 0, 1, 0}).has_value(),
+              "linear-attention LoRA refused on a full-attention layer");
+        fs::remove_all(dir);
+    }
+    std::printf("    PASS (apply matches the reference; PEFT scale and value-head order)" "\n");
 }
 
 void test_flags() {
@@ -523,6 +717,8 @@ int main() {
     std::printf("=== winfer feature tests ===\n");
     test_penalties();
     test_dry();
+    test_kv_quant();
+    test_lora();
     test_flags();
     test_model_lossless();
     test_grammar();

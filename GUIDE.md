@@ -259,6 +259,8 @@ several give a numbered list.
 | `-t <threads>`, `--gpu auto\|cuda\|vk\|off`, `--speculate` | auto | same as `run` |
 | `--draft auto\|off\|<model>` | `auto` | a small helper model that makes big ones answer faster, see [Faster answers from big models](#faster-answers-from-big-models) |
 | `--mmproj auto\|off\|<file>` | `auto` | vision file for pictures. `auto` looks next to the model and in `models/vision/` for an `mmproj*.gguf` whose name contains the model's name without its quantization (`Qwen3.5-4B` for `Qwen3.5-4B-Q4_K_M.gguf`) |
+| `--cache-type bf16\|q8_0\|q4_0` | `bf16` | how the conversation memory is stored; `q8_0` / `q4_0` use about half / a third of the memory, see [Longer conversations in less memory](#longer-conversations-in-less-memory) |
+| `--lora <file>[:scale]` | none | add a LoRA adapter (a small add-on file that changes the model's style or skills), see [LoRA adapters](#lora-adapters). Repeat for several |
 | `--stats` / `--no-color` | stats on, color on | speed line after each reply / plain output |
 
 ### Faster answers from big models
@@ -284,6 +286,46 @@ with the Q4_K_M helper (the Q8_0 one is too big a share of it, so `auto` skips t
 helper costs more than it saves. Bonsai has its own built-in helper (`--speculate`), and MoE models such as
 Qwen3.6-35B-A3B are left as they are. The helper uses 0.5–0.8 GB of RAM and is only loaded when at least 1 GB stays
 free. `--draft off` turns it off; `--draft <file>` picks one.
+
+### Longer conversations in less memory
+
+While it talks, the model keeps a memory of the conversation (the "KV cache"). It grows with every word, and
+for long chats it can take more room than you would expect: for Qwen3.5-4B it is 128 MB at 4,096 tokens and 1 GB
+at 32,768. `--cache-type q8_0` stores it in 8 bits instead of 16 (about **56%** of the memory) and `--cache-type
+q4_0` in 4 bits (about **31%**), so the same RAM holds a conversation about 2x or 3x longer. Works in `chat`,
+`run`, `bench` and `serve` (`-ctk` / `-ctv` are accepted too, like llama.cpp).
+
+The answers stay good: on Qwen3.5-4B a several-turn test where the model has to remember a name, a city and a pet
+was answered correctly with all three settings. The exact wording can differ from `bf16` because the numbers
+are rounded. Speed is about the same (Qwen3.5-4B Q4_K_M after 4,096 tokens: 11.6 tokens/s with `bf16`, 11.4 with
+`q8_0`, 11.0 with `q4_0`). `q8_0` is the safe choice; use `q4_0` when memory is really tight. A saved
+conversation (`/save`, `?action=save`) can only be loaded with the same setting. Qwen3.5-family models only (Inkling
+and other models keep their own format).
+
+### LoRA adapters
+
+A LoRA is a small add-on file (usually a few MB to a few hundred MB) that someone trained to give a model a new
+style, language or skill, without changing the model file. Load one with `--lora`:
+
+```powershell
+.\build\ramyainfer.exe chat -m models\Qwen3.5-4B-Q4_K_M.packed --lora my-adapter
+```
+
+- **Hugging Face (PEFT) adapters work directly.** Point `--lora` at the downloaded folder (the one with
+  `adapter_model.safetensors` and `adapter_config.json`) or at the `.safetensors` file; no conversion step.
+  llama.cpp needs them converted to GGUF first.
+- **llama.cpp GGUF LoRA files** (`--lora adapter.gguf`) work too.
+- **Strength:** `--lora file:0.5` (or `--lora-scaled file 0.5`, as in llama.cpp) uses it at half strength; `1` is
+  normal, `0` turns it off.
+- **Several at once:** repeat `--lora`; they are added together.
+- The adapter must be made for the same model (same size); otherwise loading stops with a message saying which layer
+  does not fit. Qwen3.5 / Qwen3.6 / Bonsai models; on mixture-of-experts models only the attention can be adapted.
+
+Checked against llama.cpp on Qwen3.5-4B with test adapters on every kind of layer: its answers' probabilities
+match llama.cpp's as closely as the two engines match without an adapter, and a Hugging Face adapter gives exactly
+the same answers as the same adapter converted to GGUF. Cost: a rank-8 adapter on every layer slowed Qwen3.5-4B
+from 13.5 to 12.9 tokens/s (llama.cpp: 12.0 to 11.2). Works in `chat`, `run`, `bench` and `serve` (the GPU
+(CUDA) whole-model path is turned off while an adapter is loaded; the CPU path is used).
 
 In-chat commands: `/think <level>`, `/system <text>`, `/reset`, `/image <file>`, `/save <name>`, `/load <name>`, `/stats`, `/exit`. A line ending in `\` continues on
 the next line. **Ctrl+C** stops the current reply (the conversation continues); at the prompt it quits.
@@ -317,6 +359,8 @@ line shows how many prompt tokens were new).
 | `--moe-spec` / `--moe-unbuffered` | off / buffered | look-ahead expert prefetch (measured net loss); bypass the OS file cache for expert misses |
 | `--generic` | off | use the general engine for dense `Q8_0` Qwen3 |
 | `--no-mtp` / `--mtp-steps <N>` | MTP on, 3 | `qwen35` models with a NextN head |
+| `--cache-type bf16\|q8_0\|q4_0` | `bf16` | conversation memory precision, see [Longer conversations in less memory](#longer-conversations-in-less-memory) |
+| `--lora <file>[:scale]`, `--lora-scaled <file> <scale>` | none | LoRA adapters, see [LoRA adapters](#lora-adapters) |
 | `--loop-adapter <file>` `--loop T` `--loop-cd w` `--mtp-head <file>` | off | Looped Qwen3.8-27B adapter, see README |
 | `--profile` | off | per-stage timing |
 
@@ -357,7 +401,7 @@ the thinking is free text and the rule starts after it.
 | :--- | :--- | :--- |
 | `-p <N>` / `-n <N>` / `-r <N>` | 512 / 128 / 3 | prompt tokens, generated tokens, repetitions (after one warm-up) |
 | `-d <N>` | 0 | context depth before the measured tokens (llama-bench `-d`) |
-| `-t`, `--ctx`, `--isa`, `--mem-mode`, `--gpu`, `--moe-cache-mb`, `--profile` | | as for `run` |
+| `-t`, `--ctx`, `--isa`, `--mem-mode`, `--gpu`, `--moe-cache-mb`, `--cache-type`, `--lora`, `--profile` | | as for `run` |
 
 ## OpenAI-compatible server (`serve`)
 
@@ -366,8 +410,9 @@ the thinking is free text and the rule starts after it.
 ```
 
 Options: `--host` (default `127.0.0.1`), `--port` (8080), `--ctx`, `-t`, `--gpu`, `--speculate`, `--draft` (as in
-`chat`; replies then report `draft_n` and `draft_n_accepted` in `timings`), `--cache-ram <MB>`, `--mmproj` (as in
-`chat`), `--alias <name>`,
+`chat`; replies then report `draft_n` and `draft_n_accepted` in `timings`), `--cache-ram <MB>`, `--mmproj`,
+`--cache-type`, `--lora` (as in `chat`; a model switch keeps them, and fails with a message if the adapter does
+not fit the new model), `--alias <name>`,
 `--open` / `--no-open` (open the browser; `web` = `serve --open`), `--no-switch`, `--slot-save-path <folder>`
 (where saved conversations go, default `sessions`).
 
@@ -423,6 +468,8 @@ the previous one is loaded again and the request gets an error. `--no-switch` ke
 | `POST /slots/0?action=save` / `restore` / `erase` | llama-server-style: `{"filename": "name.bin"}` saves the conversation the model holds to the `--slot-save-path` folder, or loads it back so the next request carrying that conversation continues without re-reading it; `erase` forgets it. A file only loads into the model that saved it. Not available while a CUDA GPU holds the model |
 | `POST /v1/chat/completions` | `messages` (text, or `text` + `image_url` parts), `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `max_tokens` / `max_completion_tokens`, `stop`, `stream`, `stream_options.include_usage`. Thinking: `reasoning_effort` (`none`, `low`, `medium`, `high`) or `chat_template_kwargs.enable_thinking` / `enable_thinking`. Default = the model template's default (Qwen3.5: off; Qwen3, Qwen3.6, Bonsai: on — Bonsai at its xhigh effort; Inkling: high). |
 | `POST /v1/completions` | raw `prompt`, same sampling fields |
+| `POST /v1/messages`, `POST /v1/messages/count_tokens` | Anthropic's Messages API, see [Apps made for Claude or for OpenAI's Responses API](#apps-made-for-claude-or-for-openais-responses-api) |
+| `POST /v1/responses` | OpenAI's Responses API, same section |
 | JSON output (both endpoints above) | `response_format: {"type": "json_object"}` (any JSON object), `{"type": "json_object", "schema": {...}}` or `{"type": "json_schema", "json_schema": {"schema": {...}}}` (OpenAI), `json_schema` / `grammar` (llama-server) |
 | Repetition (both endpoints above) | `repeat_penalty`, `repeat_last_n`, `presence_penalty`, `frequency_penalty`, `dry_multiplier`, `dry_base`, `dry_allowed_length`, `dry_penalty_last_n`, `dry_sequence_breakers` |
 | Token probabilities (both endpoints above) | chat: `"logprobs": true, "top_logprobs": n`; completions: `"logprobs": n`; `n` ≤ 20 (`n_probs` also works). Returned in OpenAI's format: how sure the model was of each answer token (`logprob`, the log of its probability under the model, before penalties and temperature) and the `n` alternatives it considered. Thinking tokens are left out |
@@ -488,6 +535,47 @@ JavaScript libraries, ...) work unchanged. Start it on Ollama's port:
 The `model` field picks the model, as described above for `/v1/models`. `/api/pull`, `/api/embed` and the other model-management
 endpoints return 501 (use `ramyainfer pull` to download).
 
+### Apps made for Claude or for OpenAI's Responses API
+
+Some apps and libraries talk to Anthropic's API (`/v1/messages`, used by the `anthropic` Python and JavaScript
+libraries and tools built on them) or to OpenAI's newer Responses API (`/v1/responses`). The server answers both, so
+these apps can use a local model by changing their base URL:
+
+```python
+import anthropic
+client = anthropic.Anthropic(base_url="http://127.0.0.1:8080", api_key="none")
+msg = client.messages.create(model="local", max_tokens=512,
+                             messages=[{"role": "user", "content": "Name three rivers in India."}])
+print(msg.content[0].text)
+
+from openai import OpenAI
+client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="none")
+first = client.responses.create(model="local", input="My name is Asha.")
+again = client.responses.create(model="local", input="What is my name?", previous_response_id=first.id)
+print(again.output_text)
+```
+
+**Anthropic `/v1/messages`:** `system`, `messages` with `text`, `image` (base64), `tool_use`, `tool_result`,
+`thinking` and text `document` blocks, `max_tokens`, `stop_sequences`, `temperature`, `top_p`, `top_k`, `tools`
+(`input_schema`), `tool_choice` `{"type": "none"}`, `thinking` `{"type": "enabled"}` (thinking is off unless asked,
+as in Anthropic's API), `stream`. Replies have `content` blocks (`thinking`, `text`, `tool_use`), `stop_reason`
+(`end_turn`, `max_tokens`, `stop_sequence`, `tool_use`), `stop_sequence` and `usage` (with
+`cache_read_input_tokens` = prompt tokens re-used from the cache). Streaming sends Anthropic's events
+(`message_start`, `content_block_start` / `_delta` / `_stop`, `message_delta`, `message_stop`).
+`/v1/messages/count_tokens` returns `{"input_tokens": n}`.
+
+**OpenAI `/v1/responses`:** `input` (text, or a list of messages with `input_text` / `input_image` parts,
+`function_call` and `function_call_output` items), `instructions`, `previous_response_id` (the server remembers
+the last 256 responses), `max_output_tokens`, `temperature`, `top_p`, `tools` (functions), `reasoning.effort`,
+`text.format` (`json_schema` / `json_object`), `store`, `stream`. Replies have `output` items (`reasoning` with the
+thinking, `message` with `output_text`, `function_call`), `status` (`incomplete` when `max_output_tokens` ran out)
+and `usage`; streaming sends the `response.*` events (`response.output_text.delta`, ...). Hosted tools such as web
+search are not available (they need OpenAI's servers) and are skipped.
+
+Both were checked with the official `anthropic` and `openai` Python libraries (text, streaming, thinking, tool calls
+and their results, pictures, stop sequences, length limits, JSON output, follow-ups by `previous_response_id`).
+Pictures must be sent inline (base64); the server does not download URLs.
+
 ## Model files: `.gguf` and `.packed`
 
 `.packed` files keep the original GGUF bytes plus weight layouts (`P_ROWPANEL8` structure-of-arrays panels) that the CPU
@@ -528,7 +616,7 @@ for `test_slice3 --real`, `Qwen3.5-0.8B-Q4_K_M.packed` (draft-model test) and `v
 .\build\test_inkling2.exe        # Inkling2 looped SWA/full attention, ShortConv, NVFP4/Q5_K/Q8_0, MoE cache
 .\build\test_slice4.exe          # Vulkan compute (F32 + Q8_0 panels, chunking, GPU vs CPU)
 .\build\test_cuda.exe            # NVIDIA only: CUDA kernels and whole-model GPU decode vs CPU
-.\build\test_features.exe        # penalties + DRY, GBNF / JSON Schema, logprobs, draft model, pictures; lossless with speculation
+.\build\test_features.exe        # 8/4-bit KV cache, LoRA, penalties + DRY, GBNF / JSON Schema, logprobs, draft model, pictures
 .\build\test_chat.exe            # tool-call parsing, template rendering, thinking / answer / tool-call splitting
 ```
 

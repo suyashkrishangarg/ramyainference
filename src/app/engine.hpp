@@ -53,6 +53,8 @@ struct EngineOptions {
     // Draft model for speculative decoding: "auto" (the smallest Qwen3.5 model next to the main one, used only
     // where it pays off: a dense model at least 5x its size), "off", or a model path.
     std::string   draft = "auto";
+    std::string   cache_type = "bf16"; // KV cache: bf16, q8_0 or q4_0 (Qwen3.5 family)
+    std::vector<std::string> loras;    // LoRA adapters, "path" or "path:scale" (Qwen3.5 family)
     // RAM for keeping other conversations' caches (MiB, 0 = off): a request that continues one of them picks
     // it up instead of re-reading the whole conversation (several apps or users talking to one server).
     uint32_t      cache_ram_mb = 2048;

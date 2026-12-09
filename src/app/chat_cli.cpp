@@ -424,6 +424,9 @@ int cmd_chat(int argc, char** argv, ChatOptions co) {
         else if ((a == "--draft" || a == "-md") && i + 1 < argc) co.engine.draft = argv[++i];
         else if (a == "--no-draft") co.engine.draft = "off";
         else if ((a == "--mmproj" || a == "-mm") && i + 1 < argc) co.engine.mmproj = argv[++i];
+        else if ((a == "--cache-type" || a == "-ctk" || a == "-ctv") && i + 1 < argc) co.engine.cache_type = argv[++i];
+        else if (a == "--lora" && i + 1 < argc) co.engine.loras.push_back(argv[++i]);
+        else if (a == "--lora-scaled" && i + 2 < argc) { std::string f = argv[++i]; co.engine.loras.push_back(f + "=" + argv[++i]); }
         else if (a == "--no-color") co.color = false;
         else if (a == "--stats") co.show_stats = true;
         else if (a == "--gpu") { if (!vk::parse_gpu_mode(next(), co.engine.gpu_mode)) { std::fprintf(stderr, "--gpu takes auto|cuda|vk|off\n"); return 1; } }
@@ -431,7 +434,8 @@ int cmd_chat(int argc, char** argv, ChatOptions co) {
             std::printf("ramyainfer chat [-m model] [--think off|low|medium|high] [--system \"instructions\"]\n"
                         "                [--temp 0.7] [--top-p 0.8] [--top-k 20] [--min-p 0] [--seed N] [-n 2048]\n"
                         "                [--ctx 4096] [-t threads] [--gpu auto|cuda|vk|off] [--stats] [--no-color]\n"
-                        "                [--draft auto|off|FILE] [--mmproj auto|off|FILE]\n"
+                        "                [--draft auto|off|FILE] [--mmproj auto|off|FILE] [--cache-type bf16|q8_0|q4_0]\n"
+                        "                [--lora FILE[:scale]] (repeat for several adapters)\n"
                         "Without -m it uses the model in the 'models' folder (or asks which one).\n"
                         "Repetition control:\n%s"
                         "Every reply as JSON: --json-schema JSON | --json-schema-file F | --grammar GBNF | --grammar-file F\n",

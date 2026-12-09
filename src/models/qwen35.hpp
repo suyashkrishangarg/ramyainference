@@ -7,10 +7,12 @@
 #include "core/thread_pool.hpp"
 #include "core/types.hpp"
 #include "models/looped_adapter.hpp"
+#include "models/lora.hpp"
 #include "gpu_vk/vk_backend.hpp"
 #include "jit_x86/cpu_probe.hpp"
 #include "jit_x86/jit_arena.hpp"
 #include "jit_x86/jit_kernels.hpp"
+#include "jit_x86/kv_quant.hpp"
 #include "memory_gov/memory_gov.hpp"
 #include "tokenizer/tokenizer.hpp"
 #include "win32_io/io_engine.hpp"
@@ -86,6 +88,7 @@ struct Qwen35RunConfig {
     bool          use_mtp = true;
     uint32_t      mtp_draft_steps = 3;
     uint32_t      prefill_chunk = 512; // prompt tokens per prefill pass (bounds scratch memory)
+    KvCacheType   kv_cache_type = KvCacheType::BF16; // q8_0 / q4_0 shrink the attention cache (CPU layers)
     uint32_t      moe_cache_mb = 0;    // 0 = Auto (MemoryGovernor); >0 overrides MoE expert cache budget in MiB
     uint32_t      moe_cache_slots = 0; // 0 = Auto from moe_cache_mb; >0 forces exact slot count (testing)
     bool          moe_spec_prefetch = false; // P2 look-ahead expert prefetch; opt-in (--moe-spec), measured net loss by default
@@ -94,6 +97,8 @@ struct Qwen35RunConfig {
     vk::GpuMode   gpu_mode = vk::GpuMode::Auto;
     // Looped-depth adapter (Looped Qwen3.8-27B, see models/looped_adapter.hpp). Empty = stock model.
     std::wstring  loop_adapter;
+    // LoRA adapters (PEFT folder / .safetensors, or llama.cpp GGUF LoRA), stacked, each with its scale.
+    std::vector<LoraSpec> loras;
     uint32_t      loop_passes = 0;       // T; 0 = 3 when an adapter is given (the adapter authors' default)
     float         loop_cd_omega = -1.0f; // LoopCD-Hidden extrapolation; < 0 = 0.15 when T >= 2, 0 disables
     // Replacement MTP (NextN) head in HF safetensors layout (mtp.fc, mtp.layers.0.*, mtp.norm, mtp.pre_fc_norm_*),
@@ -393,9 +398,12 @@ private:
     // Compact KV cache (16 trunk full-attn layers + optional 1 MTP layer)
     std::vector<int32_t> layer_kv_idx_;
     uint32_t n_kv_layers_ = 0;
-    size_t kv_layer_elems_ = 0;
-    uint16_t* k_cache_ = nullptr;
-    uint16_t* v_cache_ = nullptr;
+    KvCacheType kv_type_ = KvCacheType::BF16;
+    size_t kv_row_bytes_ = 0;   // one cached row (head_dim values) in kv_type_
+    size_t kv_layer_bytes_ = 0; // one layer: n_head_kv x max_context rows
+    uint8_t* k_cache_ = nullptr;
+    uint8_t* v_cache_ = nullptr;
+    std::vector<uint16_t> kv_deq_k_, kv_deq_v_; // quantized cache read back as BF16 for long prefill batches
 
     // DeltaNet states: 48 linear layers
     std::vector<int32_t> layer_recr_idx_;
@@ -521,6 +529,11 @@ private:
 
     // Looped-depth adapter state (T core passes, each with its own KV / DeltaNet slots)
     std::unique_ptr<LoopAdapter> loop_;
+    LoraSet lora_;                                // user LoRAs (empty layers = none)
+    const LoraLayer* cur_ulora_ = nullptr;        // user LoRA of the layer being run
+    void set_layer_lora(uint32_t il) {
+        cur_ulora_ = (il < lora_.layers.size() && lora_.layers[il].any()) ? &lora_.layers[il] : nullptr;
+    }
     uint32_t loop_T_ = 1;
     float loop_omega_ = 0.0f;
     std::vector<int32_t> loop_kv_idx_, loop_recr_idx_; // [pass * n_layer_all + il] for pass >= 1
@@ -542,8 +555,12 @@ private:
     }
     void loop_lora(LoopLoraTarget t, const float* x, size_t xs, float* y, size_t ys, size_t M) {
         if (cur_lada_) loop_->lora_add(pool_, cur_lada_->lora[size_t(t)], x, xs, y, ys, M, cur_gated_, cur_pidx_, cur_ridx_);
+        if (cur_ulora_) lora_apply(pool_, cur_ulora_->w[size_t(t)], x, xs, y, ys, M);
     }
-    bool loop_has(LoopLoraTarget t) const { return cur_lada_ && cur_lada_->lora[size_t(t)].present(); }
+    bool loop_has(LoopLoraTarget t) const {
+        return (cur_lada_ && cur_lada_->lora[size_t(t)].present()) || (cur_ulora_ && cur_ulora_->w[size_t(t)].present());
+    }
+    bool any_lora() const { return cur_lada_ || cur_ulora_; }
 
     // MTP NextN runners (blk.64)
     Result<void> mtp_catchup_and_step(const int32_t* tokens, const float* h_ptr, size_t n_catchup,

@@ -294,7 +294,23 @@ struct LoopCli {
     float omega = -1.0f;
     std::wstring mtp_head;
     bool mtp_prenorm = true;
+    KvCacheType kv_type = KvCacheType::BF16;
+    std::vector<LoraSpec> loras;
     bool parse(const std::string& a, int& i, int argc, char** argv) {
+        if (a == "--lora" && i + 1 < argc) { loras.push_back(parse_lora_arg(argv[++i])); return true; }
+        if (a == "--lora-scaled" && i + 2 < argc) {
+            LoraSpec s = parse_lora_arg(argv[++i]);
+            s.scale = static_cast<float>(std::atof(argv[++i]));
+            loras.push_back(s);
+            return true;
+        }
+        if ((a == "--cache-type" || a == "-ctk" || a == "-ctv" || a == "--cache-type-k" || a == "--cache-type-v") && i + 1 < argc) {
+            if (!parse_kv_cache_type(argv[++i], kv_type)) {
+                std::fprintf(stderr, "--cache-type takes bf16, q8_0 or q4_0\n");
+                std::exit(1);
+            }
+            return true;
+        }
         if (a == "--mtp-head" && i + 1 < argc) { mtp_head = utf8_to_wide(argv[++i]); return true; }
         if (a == "--mtp-postnorm") { mtp_prenorm = false; return true; }
         if (a == "--loop-adapter" && i + 1 < argc) { adapter = utf8_to_wide(argv[++i]); return true; }
@@ -308,6 +324,8 @@ struct LoopCli {
         rc.loop_cd_omega = omega;
         rc.mtp_head = mtp_head;
         rc.mtp_head_prenorm = mtp_prenorm;
+        rc.kv_cache_type = kv_type;
+        rc.loras = loras;
     }
 };
 LoopCli g_loop_cli;
@@ -369,7 +387,7 @@ int cmd_run(int argc, char** argv) {
         else if ((a == "--draft" || a == "-md") && i + 1 < argc) draft_path = argv[++i];
     }
     if (model_path.empty()) {
-        std::fprintf(stderr, "Usage: ramyainfer run -m <model.packed|gguf> [-p prompt] [-n max_tok] [-t threads] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--gpu auto|cuda|vk|off] [--moe-cache-mb N] [--moe-spec] [--speculate] [--draft MODEL] [--no-mtp] [--temp T --top-k K --top-p P --min-p M --seed S] [--profile]\n"
+        std::fprintf(stderr, "Usage: ramyainfer run -m <model.packed|gguf> [-p prompt] [-n max_tok] [-t threads] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--gpu auto|cuda|vk|off] [--moe-cache-mb N] [--moe-spec] [--speculate] [--draft MODEL] [--no-mtp] [--temp T --top-k K --top-p P --min-p M --seed S] [--cache-type bf16|q8_0|q4_0] [--lora FILE[:scale]] [--profile]\n"
                      "Structured output: --grammar GBNF | --grammar-file F | --json-schema JSON | --json-schema-file F\n"
                      "Repetition control:\n%s", kSamplingFlagsHelp);
         return 1;
@@ -724,7 +742,7 @@ int cmd_bench(int argc, char** argv) {
         else if (a == "--profile") profile = true;
     }
     if (model_path.empty()) {
-        std::fprintf(stderr, "Usage: ramyainfer bench -m <model.packed|gguf> [-p 512] [-n 128] [-r 3] [-d 0] [-t 0] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--gpu auto|cuda|vk|off] [--moe-cache-mb N] [--moe-spec] [--mtp] [--profile]\n");
+        std::fprintf(stderr, "Usage: ramyainfer bench -m <model.packed|gguf> [-p 512] [-n 128] [-r 3] [-d 0] [-t 0] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--gpu auto|cuda|vk|off] [--moe-cache-mb N] [--moe-spec] [--mtp] [--cache-type bf16|q8_0|q4_0] [--lora FILE[:scale]] [--profile]\n");
         return 1;
     }
 
@@ -1389,8 +1407,8 @@ void print_usage() {
         "  (add --help after any of these for options, e.g. ramyainfer chat --help)\n"
         "\n"
         "Tools:\n"
-        "  run -m <model> [-p prompt] [-n max_tok] [-t threads] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--gpu auto|cuda|vk|off] [--speculate] [--draft MODEL] [--no-mtp] [--profile]\n"
-        "  bench -m <model> [-p 512] [-n 128] [-r 3] [-d 0] [-t 0] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--gpu auto|cuda|vk|off] [--mtp] [--profile]\n"
+        "  run -m <model> [-p prompt] [-n max_tok] [-t threads] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--gpu auto|cuda|vk|off] [--speculate] [--draft MODEL] [--no-mtp] [--cache-type bf16|q8_0|q4_0] [--lora FILE[:scale]] [--profile]\n"
+        "  bench -m <model> [-p 512] [-n 128] [-r 3] [-d 0] [-t 0] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--gpu auto|cuda|vk|off] [--mtp] [--cache-type bf16|q8_0|q4_0] [--lora FILE[:scale]] [--profile]\n"
         "  tokenize -m <model> -p <text>\n"
         "  pack [--inplace] <model.gguf> [out.packed]   |   unpack <model.packed> <out.gguf>\n"
         "  inspect <model>   |   probe   |   bench-hw   |   bench-io <large_file>\n");

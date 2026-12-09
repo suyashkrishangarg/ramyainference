@@ -20,7 +20,7 @@ The [Guide](GUIDE.md) explains every step in plain words, what to do if somethin
 |---|---|
 | `ramyainfer chat` | chat in the terminal (`--think low` to let it reason first, `/image photo.jpg` to show it a picture, Ctrl+C stops an answer) |
 | `ramyainfer web` | chat in your browser, with llama.cpp's chat page built in (chat list, pictures, thinking control, skip reasoning, stop, edit, regenerate) |
-| `ramyainfer serve` | OpenAI-compatible server for other apps: `http://127.0.0.1:8080/v1` (llama-server-style `reasoning_content`, `timings`, `/props`, `/tokenize`) |
+| `ramyainfer serve` | server for other apps: OpenAI (`http://127.0.0.1:8080/v1`, chat and Responses), Anthropic (`/v1/messages`) and Ollama APIs, llama-server extras (`reasoning_content`, `timings`, `/props`, `/tokenize`) |
 | `ramyainfer pull [name]` | list / download tested models (with their vision file), or any GGUF on Hugging Face: `pull unsloth/Qwen3.5-4B-GGUF:Q8_0` |
 | `ramyainfer run`, `bench`, `tokenize` | raw prompts, benchmarks, token ids |
 
@@ -58,6 +58,9 @@ Decode on MoE models larger than RAM depends on expert reads from the SSD and va
 - **Model switching without restart:** a request naming another model in `models` (file name, `pull` name or Ollama `name:latest`) loads it in place of the current one; `/v1/models` and `/api/tags` list them all.
 - **Pictures (vision):** Qwen3.5 models answer questions about images with their Qwen3-VL projector (`mmproj`): `/image` in `chat`, the attach button in `web`, OpenAI `image_url` parts and Ollama `images` on the server. Our CPU vision encoder is faster than llama.cpp's (448x320 picture: 355 vs 475 ms; 768x768: 2.07 vs 2.53 s on 0.8B's projector); follow-up questions reuse the cache, and different pictures never share cache entries.
 - **Pull any model:** `ramyainfer pull <owner>/<repo>[:QUANT]` downloads any GGUF from Hugging Face (resumable), plus its vision file.
+- **Longer conversations in less memory:** `--cache-type q8_0` / `q4_0` stores the conversation memory (KV cache) in 8 or 4 bits: about 56% / 31% of the memory, same speed, answers checked on a multi-turn memory test.
+- **LoRA adapters:** `--lora <folder or file>[:scale]` loads Hugging Face PEFT adapters directly (no conversion) and llama.cpp GGUF LoRA files; several can be stacked. Probabilities match llama.cpp's to its no-adapter noise level on Qwen3.5-4B; about 4% slower with a rank-8 adapter on every layer.
+- **Anthropic and OpenAI Responses APIs:** `/v1/messages` (+ `count_tokens`) and `/v1/responses` (with `previous_response_id`), streaming, tools, thinking and pictures; checked with the official `anthropic` and `openai` Python libraries.
 - **Function calling (tools):** OpenAI and Ollama `tools`, streaming included; prompts match each model's chat template byte for byte (checked on Qwen3.5, Qwen3.6, Ternary Bonsai, Inkling 2). Qwen3.6 and Bonsai now get their own template rules (thinking on by default, Bonsai's reasoning-effort line).
 
 ---

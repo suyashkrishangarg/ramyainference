@@ -24,6 +24,7 @@ enum class LoopLoraTarget : uint8_t {
     Qkv = 0, Alpha, Beta, SsmOut, // DeltaNet (linear attention) layers
     Q, K, V, O,                   // full-attention layers
     Up, Down,                     // MLP
+    Gate, Z,                      // MLP gate, linear-attention output gate (user LoRAs only)
     Count
 };
 

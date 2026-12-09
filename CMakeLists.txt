@@ -51,6 +51,7 @@ add_library(winfer_core STATIC
     src/jit_x86/cpu_probe.cpp
     src/jit_x86/jit_arena.cpp
     src/jit_x86/jit_kernels.cpp
+    src/jit_x86/kv_quant.cpp
     src/kernels/ref_kernels.cpp
     src/kernels/kquant.cpp
     src/core/moe_cache.cpp
@@ -61,6 +62,7 @@ add_library(winfer_core STATIC
     src/models/vision.cpp
     src/models/inkling2.cpp
     src/models/looped_adapter.cpp
+    src/models/lora.cpp
     src/speculative/suffix_decoder.cpp
     src/gpu_vk/vk_backend.cpp
     src/gpu_cuda/cuda_driver.cpp
@@ -107,7 +109,7 @@ add_custom_command(
     COMMENT "Embedding the llama.cpp web UI"
     VERBATIM)
 
-add_executable(ramyainfer src/app/main.cpp src/app/server.cpp src/app/engine.cpp src/app/chat_cli.cpp src/app/model_store.cpp
+add_executable(ramyainfer src/app/main.cpp src/app/server.cpp src/app/api_compat.cpp src/app/engine.cpp src/app/chat_cli.cpp src/app/model_store.cpp
                ${LLAMA_UI_CPP})
 target_include_directories(ramyainfer PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_include_directories(ramyainfer PRIVATE ${CMAKE_BINARY_DIR}/generated)
