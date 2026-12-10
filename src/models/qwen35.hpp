@@ -134,6 +134,10 @@ struct Qwen35RunConfig {
     // prompt sharing a long enough prefix with a saved one resumes from it instead of recomputing, also after a
     // restart. Files beyond prompt_cache_mb are removed oldest first. Empty = off.
     std::wstring  prompt_cache_dir;
+    // DFlash block-diffusion drafter (z-lab DFlash safetensors folder/file, or a GGUF of architecture "dflash",
+    // DFlash2 included): drafts a whole block from the target's hidden states in one pass. Empty = off.
+    std::wstring  dflash;
+    uint32_t      dflash_block = 0; // rows per draft block incl. the anchor; 0 = 8 (capped at the trained size)
     uint32_t      prompt_cache_min = 256;
     uint64_t      prompt_cache_mb = 8192;
 };
@@ -227,6 +231,7 @@ struct Qwen35GenStats {
     uint64_t spec_accepted = 0;
     uint64_t spec_verifications = 0;
     uint64_t spec_mtp_drafted = 0;
+    uint64_t spec_dflash_drafted = 0;
     uint64_t spec_suffix_drafted = 0;
     uint64_t spec_model_drafted = 0;   // drafts from the --draft model
     size_t   reused_prompt_tokens = 0; // prompt prefix served from the previous request's state
@@ -411,6 +416,7 @@ public:
     ComputePool&           pool() { return pool_; }
     const JitKernels&      jit() const { return jit_; }
     const MemoryGovernor&  governor() const { return gov_; }
+    bool                   dflash_usable() const; // a DFlash drafter is loaded and this model can use it
 
 private:
     enum class LayerResidency : uint8_t {
@@ -700,6 +706,21 @@ private:
     bool mtp_prenorm_ = false;          // MTP seed = pre-output-norm hidden (true) or post-norm (false)
     std::vector<float> mtp_seed_h_;     // hidden state that seeds the next MTP draft (last evaluated row)
     Result<void> load_mtp_head(const std::wstring& path);
+    // DFlash drafter (models/qwen35_dflash.inc). dflash_capture_: run_trunk copies the tapped layers' outputs
+    // of every evaluated row into dflash_taps_ ([rows][taps][n_embd]).
+    struct DFlash;
+    std::shared_ptr<DFlash> dflash_;
+    bool dflash_capture_ = false;
+    std::vector<float> dflash_taps_;
+    Result<void> load_dflash(const std::wstring& path, uint32_t block);
+    void dflash_begin(const std::vector<int32_t>& prompt, size_t reuse);
+    Result<void> dflash_feed(const int32_t* toks, size_t n, uint32_t pos0, bool defer = false);
+    Result<void> dflash_flush();
+    Result<void> dflash_project(const float* taps, const int32_t* toks, size_t n, uint32_t pos0);
+    Result<void> dflash_propose(int32_t anchor, uint32_t pos, size_t max_d, std::vector<int32_t>& out);
+    void dflash_tap(uint32_t il, size_t n_tokens);
+    void dflash_report(uint64_t verifications, uint64_t accepted) const;
+    void dflash_note(size_t drafted, size_t accepted);
     int32_t kv_slot(uint32_t il) const {
         return cur_pass_ == 0 ? layer_kv_idx_[il] : loop_kv_idx_[size_t(cur_pass_) * cfg_.n_layer_all + il];
     }

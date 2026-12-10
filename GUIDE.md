@@ -282,6 +282,7 @@ several give a numbered list.
 | `-t <threads>`, `--gpu auto\|cuda\|vk\|off`, `--speculate` | auto | same as `run` |
 | `--draft auto\|off\|<model>` | `auto` | a small helper model that makes big ones answer faster, see [Faster answers from big models](#faster-answers-from-big-models) |
 | `--mtp-head auto\|off\|<file>` | `auto` | the model's own draft head (Qwen3.5 4B+, when no helper model is there), same section |
+| `--dflash auto\|off\|<file or folder>` | `auto` | the DFlash drafter (Qwen3.5 4B, 9B, 27B), same section |
 | `--mmproj auto\|off\|<file>` | `auto` | vision file for pictures. `auto` looks next to the model and in `models/vision/` for an `mmproj*.gguf` whose name contains the model's name without its quantization (`Qwen3.5-4B` for `Qwen3.5-4B-Q4_K_M.gguf`) |
 | `--cache-type bf16\|q8_0\|q4_0` | `bf16` | how the conversation memory is stored; `q8_0` / `q4_0` use about half / a third of the memory, see [Longer conversations in less memory](#longer-conversations-in-less-memory) |
 | `--lora <file>[:scale]` | none | add a LoRA adapter (a small add-on file that changes the model's style or skills), see [LoRA adapters](#lora-adapters). Repeat for several |
@@ -327,6 +328,33 @@ helper:
 | 9B, explanations | 1x | 1.1x | |
 
 `--mtp-head off` turns it off; `--mtp-head <file>` picks one. With `serve --parallel 2` or more it is not used.
+
+**Fastest for code and math: DFlash.** [DFlash](https://huggingface.co/z-lab/Qwen3.5-9B-DFlash) is a small
+add-on model (6 layers) that reads the big model's own inner layers and guesses a whole block of up to 16 words in
+one go. The big model checks the block in one pass and keeps the words it agrees with, so the answer is again
+exactly the same. Get it with:
+
+```
+ramyainfer pull-dflash models\Qwen3.5-9B-Q4_K_M.packed
+```
+
+This puts it in `models\Qwen3.5-9B-DFlash\` (2.6 GB for 9B, 1.3 GB for 4B; published for Qwen3.5 4B, 9B and 27B).
+A ready-made GGUF such as `Qwen3.5-4B-DFlash-Q8_0.gguf` next to the model works too. `chat`, `web` and `serve` then use
+it on their own, and the startup line says "DFlash drafter ...". It takes the place of the helper model. If the draft
+head is there as well, DFlash handles code and math, and on stories (where its guesses rarely land) it steps aside
+and the draft head guesses instead.
+
+| Qwen3.5 Q4_K_M, laptop CPU | Nothing | Draft head | 0.8B helper | DFlash (+ draft head) |
+| :--- | :--- | :--- | :--- | :--- |
+| 4B, code | 14.1 t/s | 22.8 t/s | 21.8 t/s | **31.4 t/s (2.2x)** |
+| 4B, math | 12.9 t/s | 17.8 t/s | | **25.1 t/s (1.9x)** |
+| 9B, code | 7.8 t/s | 14.1 t/s | | **15.4 t/s (2.0x)** |
+| 9B, stories | 7.6 t/s | 8.2 t/s | | 8.1 t/s |
+
+It uses about 0.7 GB (4B) or 1.3 GB (9B) of RAM plus 0.2 GB for its own memory, and is only loaded when 1 GB more
+stays free. `--dflash off` turns it off; `--dflash <file or folder>` picks one. With `serve --parallel 2` or more it is
+not used. `run --dflash <file> [--dflash-block N]` tries one by hand (`N` fixes how many words it guesses at a time;
+by default this follows how often its guesses land).
 
 ### Longer conversations in less memory
 

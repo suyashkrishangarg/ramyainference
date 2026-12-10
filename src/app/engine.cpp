@@ -113,9 +113,14 @@ public:
         for (const std::string& l : o.loras) rc.loras.push_back(parse_lora_arg(l));
         if (!o.prompt_cache.empty()) rc.prompt_cache_dir = std::filesystem::path(std::u8string(o.prompt_cache.begin(), o.prompt_cache.end())).wstring();
         rc.prompt_cache_mb = o.prompt_cache_mb;
-        const std::wstring head = pick_mtp_head(o, arch);
+        rc.dflash = pick_dflash(o, arch);
+        const std::wstring head = pick_mtp_head(o, arch, !rc.dflash.empty());
         rc.mtp_head = head;
         auto lr = model_.load(o.model_path, rc);
+        if (!lr && !rc.dflash.empty() && o.dflash == "auto") { // a drafter that does not load: carry on without it
+            rc.dflash.clear();
+            lr = model_.load(o.model_path, rc);
+        }
         if (!lr && !head.empty() && o.mtp_head == "auto") { // a head that does not fit: carry on without it
             rc.mtp_head.clear();
             lr = model_.load(o.model_path, rc);
@@ -125,6 +130,10 @@ public:
         if (!rc.mtp_head.empty() && model_.load_stats().mtp_loaded && !model_.cuda_active()) {
             speculate_ = true;
             mtp_path_ = rc.mtp_head;
+        }
+        if (!rc.dflash.empty() && model_.dflash_usable()) {
+            speculate_ = true;
+            dflash_path_ = rc.dflash;
         }
         stash_budget_ = static_cast<uint64_t>(o.cache_ram_mb) << 20;
         find_mmproj(o);
@@ -141,6 +150,7 @@ public:
                       narrow_name(o.model_path).c_str(), arch.c_str(), o.max_context, model_.load_stats().load_ms / 1000.0);
         desc_ = buf;
         if (draft_) desc_ += ", draft model " + narrow_name(draft_path_);
+        if (!dflash_path_.empty()) desc_ += ", DFlash drafter " + narrow_name(dflash_path_);
         if (!mtp_path_.empty()) desc_ += ", draft head " + narrow_name(mtp_path_);
         if (!mmproj_path_.empty()) desc_ += ", sees images (" + narrow_name(mmproj_path_) + ")";
         return {};
@@ -196,7 +206,35 @@ private:
     // The model's own multi-token-prediction head (from the original checkpoint), measured on Qwen3.5 Q4_K_M with
     // identical output: 4B 13.3 -> 21.4 t/s (code) / 13.9 -> 20.5 (prose), 9B 6.8 -> 12.6 (code). 2B and 0.8B gain
     // nothing, so "auto" starts at 4B; on 9B the 0.8B draft model is faster still for code, so it wins when present.
-    std::wstring pick_mtp_head(const EngineOptions& o, const std::string& arch) const {
+    // DFlash (z-lab block diffusion drafter): one pass drafts a block of up to 16 tokens from the target's own
+    // hidden layers. Qwen3.5 Q4_K_M, identical output, best of 3 on a laptop: 9B code 7.8 -> 15.4 t/s (MTP head
+    // 14.1), 4B code 14.1 -> 31.4 (head 22.8, 0.8B helper 21.8). On prose it hands over to the MTP head.
+    std::wstring pick_dflash(const EngineOptions& o, const std::string& arch) const {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        if (o.dflash == "off" || o.dflash.empty()) return {};
+        if (o.dflash != "auto") return fs::path(std::u8string(o.dflash.begin(), o.dflash.end())).wstring();
+        if (arch != "qwen35") return {};
+        const fs::path mp(o.model_path);
+        const std::string base = model_base_name(mp.stem().string());
+        if (base.rfind("Qwen3.5-", 0) != 0) return {};
+        const std::wstring wbase = fs::path(std::u8string(base.begin(), base.end())).wstring() + L"-DFlash";
+        fs::path pick;
+        for (const auto& de : fs::directory_iterator(mp.parent_path(), ec)) {
+            const std::wstring name = de.path().filename().wstring();
+            if (!name.starts_with(wbase)) continue;
+            if (de.is_directory(ec) && fs::exists(de.path() / L"model.safetensors", ec)) { pick = de.path(); break; }
+            if (de.path().extension() == L".gguf") pick = de.path();
+        }
+        if (pick.empty()) return {};
+        uint64_t bytes = 0;
+        if (fs::is_directory(pick, ec)) bytes = fs::file_size(pick / L"model.safetensors", ec) / 2; // stored as Q8_0
+        else bytes = fs::file_size(pick, ec);
+        if (available_ram_bytes() < bytes + (1ull << 30)) return {};
+        return pick.wstring();
+    }
+
+    std::wstring pick_mtp_head(const EngineOptions& o, const std::string& arch, bool have_dflash) const {
         namespace fs = std::filesystem;
         std::error_code ec;
         if (o.mtp_head == "off" || o.mtp_head.empty()) return {};
@@ -213,7 +251,7 @@ private:
         // A helper model (the one "auto" drafting would pick) beats the head: Qwen3.5-4B Q4_K_M, 13.0-14.1 t/s
         // alone -> 23.7 code / 12.8 prose with the head, 25.9 / 15.4 with the 0.8B helper. The head is for those
         // who do not have the helper.
-        if (o.draft == "auto") {
+        if (o.draft == "auto" && !have_dflash) { // with DFlash the head covers prose and the helper stays out
             const uint64_t main_bytes = fs::file_size(mp, ec);
             for (const auto& de : fs::directory_iterator(mp.parent_path(), ec)) {
                 const std::wstring name = de.path().filename().wstring();
@@ -238,7 +276,7 @@ private:
         std::wstring pick;
         if (automatic) {
             if (arch != "qwen35" || model_.config().moe || model_.load_stats().mtp_loaded || o.speculate ||
-                model_.cuda_active())
+                model_.cuda_active() || model_.dflash_usable())
                 return {};
             const uint64_t main_bytes = fs::file_size(fs::path(o.model_path), ec);
             if (ec) return {};
@@ -337,7 +375,7 @@ private:
 
 public:
     bool enable_parallel(size_t n, std::function<void()> wake) override {
-        if (n < 2 || !model_.can_batch() || draft_ || !mtp_path_.empty()) return false;
+        if (n < 2 || !model_.can_batch() || draft_ || !mtp_path_.empty() || !dflash_path_.empty()) return false;
         par_n_ = n;
         wake_ = std::move(wake);
         slots_.assign(n, Slot{});
@@ -681,6 +719,7 @@ private:
     std::unique_ptr<Qwen35Model> draft_; // destroyed before model_, which only holds a pointer to it
     std::wstring draft_path_;
     std::wstring mtp_path_; // draft head in use (see pick_mtp_head)
+    std::wstring dflash_path_; // DFlash drafter in use (see pick_dflash)
     std::vector<Stashed> stash_;
     uint64_t stash_bytes_ = 0, stash_budget_ = 0;
     bool speculate_ = false;

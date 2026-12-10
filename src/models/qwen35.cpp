@@ -1673,6 +1673,10 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
         mtp_prenorm_ = cfg.mtp_head_prenorm;
     }
     mtp_seed_h_.assign(mtp_hd(), 0.0f);
+    dflash_.reset();
+    if (!cfg.dflash.empty()) {
+        if (auto r = load_dflash(cfg.dflash, cfg.dflash_block); !r) return r.error();
+    }
     {
         bool need_q80 = false, any_bf16 = false;
         auto q80 = [&](const Qwen35TensorRef& r) {
@@ -3966,6 +3970,7 @@ Result<void> Qwen35Model::run_trunk(size_t n_tokens, uint32_t pos0, bool deferre
         cur_lada_ = nullptr;
         for (uint32_t il = 0; il < cfg_.n_layer; ++il) {
             if (auto r = run_layer(il); !r) return r;
+            if (dflash_capture_) dflash_tap(il, n_tokens);
         }
     } else {
         // Looped depth: prelude -> T core passes (each with its own state slots) -> LoopCD -> coda.
@@ -4921,6 +4926,7 @@ Result<size_t> Qwen35Model::prefill_prompt(const std::vector<int32_t>& prompt_id
     }
     state_tokens_valid_ = true;
     state_tokens_.assign(prompt_ids.begin(), prompt_ids.end());
+    if (dflash_capture_) dflash_begin(prompt_ids, reuse);
 
     // Chunked prefill bounds scratch memory (buffers scale with tokens x FFN width); KV / DeltaNet state
     // carry across chunks and every kernel is row-independent, so the result equals one-shot prefill.
@@ -4937,6 +4943,12 @@ Result<size_t> Qwen35Model::prefill_prompt(const std::vector<int32_t>& prompt_id
             return r.error();
         }
         if (prompt_hs) prompt_hs->insert(prompt_hs->end(), chunk_hs.begin(), chunk_hs.end());
+        if (dflash_capture_) {
+            if (auto r = dflash_feed(prompt_ids.data() + c0, n, static_cast<uint32_t>(c0)); !r) {
+                state_tokens_valid_ = false;
+                return r.error();
+            }
+        }
         if (ckpt_at > 0 && c0 + n == ckpt_at) {
             ckpt_s_.assign(recr_s_curr_, recr_s_curr_ + static_cast<size_t>(n_recr_layers_) * recr_s_layer_elems_);
             ckpt_conv_.assign(recr_conv_, recr_conv_ + static_cast<size_t>(n_recr_layers_) * recr_conv_layer_elems_);
@@ -5270,7 +5282,11 @@ Result<Qwen35GenStats> Qwen35Model::generate(const std::vector<int32_t>& prompt_
     if (speculate) suffix.append_batch(prompt_ids.data(), prompt_ids.size());
 
     const bool use_mtp_spec = (speculate && cfg_.has_mtp && load_stats_.mtp_loaded && run_cfg_.mtp_draft_steps > 0);
-    const bool use_draft_model = draft_ && !use_mtp_spec && images_.empty() && cfg_.hc == 0;
+    // DFlash drafts first; when its block is not worth checking (prose), the MTP head, if any, drafts instead.
+    const bool use_dflash = speculate && dflash_usable();
+    const bool use_draft_model = draft_ && !use_mtp_spec && !use_dflash && images_.empty() && cfg_.hc == 0;
+    struct DfCapture { bool& f; ~DfCapture() { f = false; } } df_capture{dflash_capture_};
+    dflash_capture_ = use_dflash; // prefill and verify rows hand the tapped layers to the DFlash drafter
     std::vector<float> prompt_hs;
     std::vector<int32_t> mtp_pending_toks;
     std::vector<float> mtp_pending_hs;
@@ -5314,7 +5330,11 @@ Result<Qwen35GenStats> Qwen35Model::generate(const std::vector<int32_t>& prompt_
     while (generated.size() < max_new_tokens && pos < run_cfg_.max_context && !stop_requested_) {
         std::vector<int32_t> draft;
         bool anchored_mtp = false;
-        if (use_draft_model) {
+        if (use_dflash) {
+            const size_t k = (std::min)(max_new_tokens - generated.size(), static_cast<size_t>(run_cfg_.max_context - pos - 1));
+            if (auto r = dflash_propose(next_tok, pos, k, draft); !r) return r.error();
+            st.spec_dflash_drafted += draft.size();
+        } else if (use_draft_model) {
             const size_t k = (std::min)(draft_k_, (std::min)(max_new_tokens - generated.size(),
                                                              static_cast<size_t>(run_cfg_.max_context - pos - 1)));
             std::vector<int32_t> ctx(state_tokens_);
@@ -5384,6 +5404,7 @@ Result<Qwen35GenStats> Qwen35Model::generate(const std::vector<int32_t>& prompt_
                 state_tokens_valid_ = false;
                 return r.error();
             }
+            if (use_dflash) if (auto r = dflash_feed(&next_tok, 1, pos, true); !r) return r.error();
             state_tokens_.push_back(next_tok);
             next_tok = static_cast<int32_t>(pick_token(logits_buf_.data(), pos + 1));
             ++pos;
@@ -5415,6 +5436,10 @@ Result<Qwen35GenStats> Qwen35Model::generate(const std::vector<int32_t>& prompt_
             return r.error();
         }
         state_tokens_.insert(state_tokens_.end(), batch.begin(), batch.begin() + static_cast<ptrdiff_t>(accepted));
+        if (use_dflash) {
+            if (auto r = dflash_feed(batch.data(), accepted, pos, true); !r) return r.error();
+            if (!anchored_mtp) dflash_note(draft.size(), accepted > 0 ? accepted - 1 : 0); // only DFlash's own blocks
+        }
         ++st.spec_verifications;
         st.spec_drafted += draft.size();
         st.spec_accepted += (accepted > 0) ? (accepted - 1) : 0;
@@ -5462,7 +5487,10 @@ Result<Qwen35GenStats> Qwen35Model::generate(const std::vector<int32_t>& prompt_
     if (st.decode_ms > 0.0 && st.generated_tokens > 1) {
         st.decode_tps = ((st.generated_tokens - 1) * 1000.0) / st.decode_ms;
     }
+    if (use_dflash && std::getenv("RI_DFLASH_STATS")) dflash_report(st.spec_verifications, st.spec_accepted);
     return st;
 }
+
+#include "models/qwen35_dflash.inc"
 
 } // namespace winfer

@@ -880,6 +880,77 @@ void test_mtp_head() {
     std::printf("    PASS\n");
 }
 
+// DFlash (z-lab block drafter, GGUF or safetensors) drafts whole blocks from the target's tapped layers: output
+// identical to plain decoding alone, with the MTP head as the prose fallback, with a fixed block, across turns.
+void test_dflash() {
+    namespace fs = std::filesystem;
+    struct Case { const wchar_t* model; const wchar_t* drafter; const wchar_t* head; bool full; };
+    const Case cases[] = {{L"Qwen3.5-4B-Q4_K_M.packed", L"Qwen3.5-4B-DFlash-Q8_0.gguf", L"Qwen3.5-4B.mtp.safetensors", true},
+                          {L"Qwen3.5-9B-Q4_K_M.packed", L"Qwen3.5-9B-DFlash", L"Qwen3.5-9B.mtp.safetensors", false}};
+    bool any = false;
+    for (const Case& c : cases) {
+        const wchar_t* tpath = model_file(c.model);
+        const fs::path dpath = fs::path(tpath).replace_filename(c.drafter), hpath = fs::path(tpath).replace_filename(c.head);
+        if (!fs::exists(tpath) || !fs::exists(dpath)) continue;
+        any = true;
+        std::printf("[9c] DFlash drafter %ls: identical output%s...\n", c.drafter, c.full ? ", MTP fallback, fixed block, follow-up turns, sampling" : "");
+        const std::string q1 = "<|im_start|>user\nWrite a Python function that checks whether a number is prime.<|im_end|>\n"
+                               "<|im_start|>assistant\n<think>\n\n</think>\n\n";
+        for (int setup = 0; setup < (c.full ? 3 : 1); ++setup) { // 0 DFlash alone, 1 + MTP head, 2 fixed block 4
+            if (setup == 1 && !fs::exists(hpath)) continue;
+            Qwen35RunConfig cfg;
+            cfg.max_context = 1024;
+            cfg.gpu_mode = vk::GpuMode::Off;
+            cfg.dflash = dpath.wstring();
+            if (setup == 1) cfg.mtp_head = hpath.wstring();
+            if (setup == 2) cfg.dflash_block = 4;
+            Qwen35Model m;
+            auto lr = m.load(tpath, cfg);
+            CHECK(lr.has_value(), lr ? "" : lr.error().message.c_str());
+            CHECK(m.dflash_usable(), "the DFlash drafter was not loaded");
+            auto gen = [&](const std::vector<int32_t>& ids, const SamplerParams& sp, bool spec, Qwen35GenStats* st = nullptr) {
+                std::vector<int32_t> out;
+                auto r = m.generate(ids, 48, spec, sp, [&](int32_t t) { out.push_back(t); });
+                CHECK(r.has_value(), "generate");
+                if (st) *st = *r;
+                return out;
+            };
+            for (int variant = 0; variant < (setup == 0 && c.full ? 2 : 1); ++variant) {
+                SamplerParams sp;
+                if (variant == 1) { sp.temperature = 0.8f; sp.seed = 7; }
+                const auto turn1 = m.tokenizer().encode(q1, true);
+                m.reset_state();
+                const auto ref1 = gen(turn1, sp, false);
+                std::vector<int32_t> hist, ref2;
+                if (c.full) {
+                    hist = m.tokenizer().encode(q1.substr(0, q1.size() - 19) + m.tokenizer().decode(ref1) +
+                                                "<|im_end|>\n<|im_start|>user\nNow in Rust.<|im_end|>\n"
+                                                "<|im_start|>assistant\n<think>\n\n</think>\n\n", true);
+                    m.reset_state();
+                    ref2 = gen(hist, sp, false);
+                }
+                m.reset_state();
+                Qwen35GenStats s1{}, s2{};
+                const auto got1 = gen(turn1, sp, true, &s1);
+                CHECK(got1 == ref1, "DFlash changed the first reply");
+                CHECK(s1.spec_dflash_drafted > 0 && s1.spec_accepted > 0, "DFlash was not used");
+                if (c.full) {
+                    const auto got2 = gen(hist, sp, true, &s2);
+                    CHECK(got2 == ref2, "DFlash changed the follow-up reply");
+                    CHECK(s2.reused_prompt_tokens > 0, "the follow-up did not reuse the cache");
+                }
+                std::printf("    setup %d variant %d: identical (%zu + %zu tokens), %llu checks, accepted %llu of %llu drafts\n",
+                            setup, variant, got1.size(), ref2.size(),
+                            static_cast<unsigned long long>(s1.spec_verifications + s2.spec_verifications),
+                            static_cast<unsigned long long>(s1.spec_accepted + s2.spec_accepted),
+                            static_cast<unsigned long long>(s1.spec_drafted + s2.spec_drafted));
+            }
+        }
+    }
+    if (!any) { std::printf("[9c] SKIP: Qwen3.5-4B-Q4_K_M.packed + Qwen3.5-4B-DFlash-Q8_0.gguf (z-lab) needed\n"); return; }
+    std::printf("    PASS\n");
+}
+
 void test_vision() {
     const wchar_t* tpath = model_file(L"Qwen3.5-0.8B-Q8_0.packed");
     const std::wstring vpath = (std::filesystem::path(tpath).parent_path() / L"vision" / L"mmproj-Qwen3.5-0.8B-F16.gguf").wstring();
@@ -1031,6 +1102,7 @@ int main() {
     test_logprobs();
     test_draft_model();
     test_mtp_head();
+    test_dflash();
     test_vision();
     test_parallel_decode();
     test_prompt_cache();

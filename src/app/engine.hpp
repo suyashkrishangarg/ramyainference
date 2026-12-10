@@ -60,6 +60,9 @@ struct EngineOptions {
     // to a Qwen3.5 model of 4B or more (`ramyainfer pull` fetches it) unless a draft model 10x smaller is there;
     // "off"; or a path.
     std::string   mtp_head = "auto";
+    // DFlash block drafter (z-lab): "auto" uses <base>-DFlash*.gguf or a <base>-DFlash folder next to a Qwen3.5
+    // model; "off"; or a path. It drafts up to 16 tokens per check and hands over to the MTP head on prose.
+    std::string   dflash = "auto";
     std::string   cache_type = "bf16"; // KV cache: bf16, q8_0 or q4_0 (all models; GPU-held layers stay 16-bit)
     std::string   prompt_cache;          // folder for the persistent prompt cache (empty = off; Qwen3.5 family)
     uint64_t      prompt_cache_mb = 8192;

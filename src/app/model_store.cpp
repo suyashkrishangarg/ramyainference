@@ -991,6 +991,40 @@ int cmd_pull_mtp(int argc, char** argv) {
     return fetch_mtp_head(base) ? 0 : 1;
 }
 
+// z-lab's DFlash drafter for a Qwen3.5 model (public: 4B, 9B, 27B), into <folder>/<base>-DFlash/ next to the
+// model, where `chat`, `web` and `serve` find it on their own.
+int cmd_pull_dflash(int argc, char** argv) {
+    if (argc < 3) {
+        std::fprintf(stderr, "Use: ramyainfer pull-dflash <model file or name>, e.g. ramyainfer pull-dflash models\\Qwen3.5-9B-Q4_K_M.packed\n");
+        return 1;
+    }
+    std::error_code ec;
+    const fs::path given = u8path(argv[2]);
+    const bool is_file = fs::is_regular_file(given, ec); // a bare name such as Qwen3.5-9B has no extension to drop
+    const std::string base = model_base_name(is_file ? given.stem().string() : given.filename().string());
+    if (!mtp_head_eligible(base) || !safe_hf_part(base, false)) {
+        std::fprintf(stderr, "%s: DFlash drafters are published for Qwen3.5 4B, 9B and 27B.\n", base.c_str());
+        return 1;
+    }
+    const fs::path dir = (is_file ? given.parent_path() : fs::path("models")) / (base + "-DFlash");
+    fs::create_directories(dir, ec);
+    const std::string url = "https://huggingface.co/z-lab/" + base + "-DFlash/resolve/main/";
+    std::printf("DFlash drafter for %s (z-lab/%s-DFlash): it guesses up to 16 words at a time, which the model then\n"
+                "checks, so code and math come out about twice as fast with exactly the same text.\n", base.c_str(), base.c_str());
+    std::string body;
+    if (!fs::exists(dir / "config.json", ec)) {
+        if (!http_get(url + "config.json", dir / "config.json.tmp", -1, -1, body) || body.find("dflash") == std::string::npos) {
+            std::fprintf(stderr, "z-lab/%s-DFlash is not available (only 4B, 9B and 27B are published).\n", base.c_str());
+            fs::remove(dir, ec);
+            return 1;
+        }
+        std::ofstream(dir / "config.json", std::ios::binary).write(body.data(), static_cast<std::streamsize>(body.size()));
+    }
+    if (!download(url + "model.safetensors", dir / "model.safetensors", -1, "the DFlash drafter")) return 1;
+    std::printf("Done: %s\n", path_utf8(dir).c_str());
+    return 0;
+}
+
 int cmd_pull(int argc, char** argv) {
     bool vision = true;
     std::string what;

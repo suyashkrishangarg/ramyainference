@@ -19,6 +19,7 @@ struct ServeOptions {
     bool          speculate = false;
     std::string   draft = "auto"; // draft model for speculative decoding: auto, off or a path
     std::string   mtp_head = "auto"; // the model's own draft head (<base>.mtp.safetensors): auto, off or a path
+    std::string   dflash = "auto";   // DFlash block drafter (<base>-DFlash*.gguf or folder): auto, off or a path
     uint32_t      cache_ram_mb = 2048; // other conversations' caches kept in RAM (0 = off)
     std::string   mmproj = "auto";     // vision projector for image input: auto, off or a path
     std::string   cache_type = "bf16";   // KV cache precision: bf16, q8_0, q4_0

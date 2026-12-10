@@ -52,6 +52,8 @@ bool mtp_head_eligible(const std::string& base);
 bool fetch_mtp_head(const std::string& base);
 // ramyainfer pull-mtp <model file or base name>
 int cmd_pull_mtp(int argc, char** argv);
+// ramyainfer pull-dflash <model file or base name>: z-lab's DFlash drafter into <base>-DFlash/ next to the model
+int cmd_pull_dflash(int argc, char** argv);
 const CatalogModel* find_catalog_model(const std::string& name);
 
 // Total physical memory in GB (0 if unknown).

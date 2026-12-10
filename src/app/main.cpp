@@ -296,6 +296,8 @@ struct LoopCli {
     uint32_t passes = 0;
     float omega = -1.0f;
     std::wstring mtp_head;
+    std::wstring dflash;
+    uint32_t dflash_block = 0;
     bool mtp_prenorm = true;
     KvCacheType kv_type = KvCacheType::BF16;
     std::vector<LoraSpec> loras;
@@ -319,6 +321,8 @@ struct LoopCli {
             return true;
         }
         if (a == "--mtp-head" && i + 1 < argc) { mtp_head = utf8_to_wide(argv[++i]); return true; }
+        if (a == "--dflash" && i + 1 < argc) { dflash = utf8_to_wide(argv[++i]); return true; }
+        if (a == "--dflash-block" && i + 1 < argc) { dflash_block = static_cast<uint32_t>(std::atoi(argv[++i])); return true; }
         if (a == "--mtp-postnorm") { mtp_prenorm = false; return true; }
         if (a == "--loop-adapter" && i + 1 < argc) { adapter = utf8_to_wide(argv[++i]); return true; }
         if (a == "--loop" && i + 1 < argc) { passes = static_cast<uint32_t>(std::atoi(argv[++i])); return true; }
@@ -330,6 +334,8 @@ struct LoopCli {
         rc.loop_passes = passes;
         rc.loop_cd_omega = omega;
         rc.mtp_head = mtp_head;
+        rc.dflash = dflash;
+        rc.dflash_block = dflash_block;
         rc.mtp_head_prenorm = mtp_prenorm;
         rc.kv_cache_type = kv_type;
         rc.loras = loras;
@@ -1418,6 +1424,7 @@ void print_usage() {
         "  ramyainfer pull <name>           download one (example: ramyainfer pull qwen3.5-4b)\n"
         "  ramyainfer pull <owner>/<repo>   any GGUF model on Hugging Face (example: unsloth/Qwen3.5-4B-GGUF:Q8_0)\n"
         "  ramyainfer pull-mtp <model>      add the draft head of a Qwen3.5 model (4B+): faster, same answers\n"
+        "  ramyainfer pull-dflash <model>   add the DFlash drafter (Qwen3.5 4B/9B/27B): code ~2x faster, same answers\n"
         "  ramyainfer login [token]         save a Hugging Face token, for private and gated models (logout: remove it)\n"
         "  ramyainfer models                every model on this computer (add <file or folder> / remove <path>)\n"
         "  ramyainfer chat                  chat in this window\n"
@@ -1502,6 +1509,7 @@ int main(int argc, char** argv) {
     if (cmd == "chat") return cmd_chat(argc, argv);
     if (cmd == "pull" || cmd == "download") return cmd_pull(argc, argv);
     if (cmd == "pull-mtp") return cmd_pull_mtp(argc, argv);
+    if (cmd == "pull-dflash") return cmd_pull_dflash(argc, argv);
     if (cmd == "models") return cmd_models(argc, argv);
     if (cmd == "login") return cmd_login(argc, argv);
     if (cmd == "logout") return cmd_logout();

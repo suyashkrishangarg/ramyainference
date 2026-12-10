@@ -429,6 +429,7 @@ int cmd_chat(int argc, char** argv, ChatOptions co) {
         else if ((a == "--cache-type" || a == "-ctk" || a == "-ctv") && i + 1 < argc) co.engine.cache_type = argv[++i];
         else if (a == "--prompt-cache" && i + 1 < argc) co.engine.prompt_cache = argv[++i];
         else if (a == "--mtp-head" && i + 1 < argc) co.engine.mtp_head = argv[++i];
+        else if (a == "--dflash" && i + 1 < argc) co.engine.dflash = argv[++i];
         else if (a == "--prompt-cache-mb" && i + 1 < argc) co.engine.prompt_cache_mb = std::strtoull(argv[++i], nullptr, 10);
         else if (a == "--lora" && i + 1 < argc) co.engine.loras.push_back(argv[++i]);
         else if (a == "--lora-scaled" && i + 2 < argc) { std::string f = argv[++i]; co.engine.loras.push_back(f + "=" + argv[++i]); }
@@ -439,7 +440,7 @@ int cmd_chat(int argc, char** argv, ChatOptions co) {
             std::printf("ramyainfer chat [-m model] [--think off|low|medium|high] [--system \"instructions\"]\n"
                         "                [--temp 0.7] [--top-p 0.8] [--top-k 20] [--min-p 0] [--seed N] [-n 2048]\n"
                         "                [--ctx 4096] [-t threads] [--gpu auto|cuda|vk|off] [--stats] [--no-color]\n"
-                        "                [--draft auto|off|FILE] [--mmproj auto|off|FILE] [--cache-type bf16|q8_0|q4_0] [--prompt-cache DIR] [--mtp-head auto|off|FILE]\n"
+                        "                [--draft auto|off|FILE] [--mmproj auto|off|FILE] [--cache-type bf16|q8_0|q4_0] [--prompt-cache DIR] [--mtp-head auto|off|FILE] [--dflash auto|off|PATH]\n"
                         "                [--lora FILE[:scale]] (repeat for several adapters)\n"
                         "Without -m it uses the model in the 'models' folder (or asks which one).\n"
                         "Repetition control:\n%s"
