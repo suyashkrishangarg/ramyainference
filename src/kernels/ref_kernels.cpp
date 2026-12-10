@@ -320,20 +320,48 @@ void rmsnorm_f32_ref(const float* x, const float* w, float* y, size_t n, float e
     }
 }
 
-void rope_neox_f32_ref(float* qk, size_t n_heads, size_t head_dim, size_t rotary_dim, uint32_t pos, float freq_base) {
-    const size_t half = rotary_dim / 2;
-    for (size_t h = 0; h < n_heads; ++h) {
-        float* vec = qk + h * head_dim;
+namespace {
+// cos / sin of pos * base^(-2i / rotary_dim) for i < rotary_dim / 2, computed once per call (shared by every head).
+struct RopeTable {
+    float c[512], s[512];
+    RopeTable(size_t half, size_t rotary_dim, uint32_t pos, float freq_base) {
         for (size_t i = 0; i < half; ++i) {
             const double inv_freq = std::pow(static_cast<double>(freq_base),
                                              -2.0 * static_cast<double>(i) / static_cast<double>(rotary_dim));
             const double angle = static_cast<double>(pos) * inv_freq;
-            const float c = static_cast<float>(std::cos(angle));
-            const float s = static_cast<float>(std::sin(angle));
+            c[i] = static_cast<float>(std::cos(angle));
+            s[i] = static_cast<float>(std::sin(angle));
+        }
+    }
+};
+} // namespace
+
+void rope_neox_f32_ref(float* qk, size_t n_heads, size_t head_dim, size_t rotary_dim, uint32_t pos, float freq_base) {
+    const size_t half = rotary_dim / 2;
+    if (half > 512) return;
+    const RopeTable t(half, rotary_dim, pos, freq_base);
+    for (size_t h = 0; h < n_heads; ++h) {
+        float* vec = qk + h * head_dim;
+        for (size_t i = 0; i < half; ++i) {
             const float x0 = vec[i];
             const float x1 = vec[i + half];
-            vec[i]        = x0 * c - x1 * s;
-            vec[i + half] = x0 * s + x1 * c;
+            vec[i]        = x0 * t.c[i] - x1 * t.s[i];
+            vec[i + half] = x0 * t.s[i] + x1 * t.c[i];
+        }
+    }
+}
+
+void rope_norm_f32_ref(float* qk, size_t n_heads, size_t head_dim, size_t rotary_dim, uint32_t pos, float freq_base) {
+    const size_t half = rotary_dim / 2;
+    if (half > 512) return;
+    const RopeTable t(half, rotary_dim, pos, freq_base);
+    for (size_t h = 0; h < n_heads; ++h) {
+        float* vec = qk + h * head_dim;
+        for (size_t i = 0; i < half; ++i) {
+            const float x0 = vec[2 * i];
+            const float x1 = vec[2 * i + 1];
+            vec[2 * i]     = x0 * t.c[i] - x1 * t.s[i];
+            vec[2 * i + 1] = x0 * t.s[i] + x1 * t.c[i];
         }
     }
 }

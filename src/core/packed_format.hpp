@@ -138,7 +138,18 @@ struct PackStats {
     bool verified = false;
 };
 
+// Group id of per_layer_token_embd.weight (never pinned; see parse_block_layer).
+constexpr uint32_t kWpkGroupPerLayerEmbd = 0x7FFF0000u;
+
+// Split GGUFs ("<prefix>-00001-of-00003.gguf"): parses the name; false if it is not one.
+bool split_gguf_name(const std::wstring& path, std::wstring& prefix, uint32_t& idx, uint32_t& count);
+// The .packed path for a GGUF: same name with .packed (a split model drops its -00001-of-0000N part).
+std::wstring default_packed_path(const std::wstring& gguf);
+// Joins the parts of a split GGUF (given its first part) into one regular GGUF.
+Result<void> merge_split_gguf(const std::wstring& first_part, const std::wstring& out_gguf);
+
 // Sidecar conversion: writes out_packed next to src_gguf, verifies unpack(pack(x)) == source_sha256.
+// A split GGUF (first part) is joined into a temporary single file first.
 Result<PackStats> pack_gguf_sidecar(const std::wstring& src_gguf, const std::wstring& out_packed);
 
 // Fault-injection hook for Slice 1 crash-recovery verification:

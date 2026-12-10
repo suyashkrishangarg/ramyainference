@@ -264,4 +264,104 @@ void attn_quant_small(ComputePool& pool, KvCacheType t, const float* q, const ui
         }
 }
 
+void attn_cells(ComputePool& pool, KvCacheType t, size_t n_tok, const float* const* q, const uint8_t* const* k_cache,
+                const uint8_t* const* v_cache, const int32_t* const* cells, const uint32_t* n_cells, float* const* out,
+                size_t H, size_t Hkv, size_t D, size_t max_seq, float scale) {
+    if (n_tok == 0) return;
+    const size_t gqa = H / Hkv, rb = kv_row_bytes(t, D);
+    size_t max_cells = 0;
+    for (size_t i = 0; i < n_tok; ++i) max_cells = (std::max)(max_cells, static_cast<size_t>(n_cells[i]));
+    // Few tokens (decode): split each token's cells so every thread has work; many tokens: one piece each.
+    const size_t want = (std::max<size_t>)(1, (4 * pool.num_threads() + n_tok * Hkv - 1) / (n_tok * Hkv));
+    const size_t n_chunks = (std::max<size_t>)(1, (max_cells + kChunk - 1) / kChunk);
+    const size_t nsplit = (std::min)(want, n_chunks);
+    const size_t span = ((n_chunks + nsplit - 1) / nsplit) * kChunk;
+    const size_t items = n_tok * Hkv * nsplit;
+    thread_local std::vector<float> tl_pm, tl_pd, tl_po;
+    std::vector<float>& pm = tl_pm;
+    std::vector<float>& pd = tl_pd;
+    std::vector<float>& po = tl_po;
+    pm.assign(items * gqa, -INFINITY);
+    pd.assign(items * gqa, 0.0f);
+    po.assign(items * gqa * D, 0.0f);
+
+    pool.parallel_for_dynamic(items, 1, [&](uint64_t ib, uint64_t ie, uint32_t) {
+        thread_local std::vector<float> kf, vf, sc;
+        if (kf.size() < kChunk * D) { kf.resize(kChunk * D); vf.resize(kChunk * D); }
+        if (sc.size() < kChunk + 8) sc.resize(kChunk + 8);
+        for (uint64_t it = ib; it < ie; ++it) {
+            const size_t tok = static_cast<size_t>(it / (Hkv * nsplit));
+            const size_t kvh = static_cast<size_t>((it / nsplit) % Hkv), sp = static_cast<size_t>(it % nsplit);
+            const size_t nc = n_cells[tok];
+            const size_t r0 = sp * span, r1 = (std::min)(nc, r0 + span);
+            const int32_t* cl = cells[tok];
+            const uint8_t* kc = k_cache[tok] + kvh * max_seq * rb;
+            const uint8_t* vc = v_cache[tok] + kvh * max_seq * rb;
+            for (size_t c0 = r0; c0 < r1; c0 += kChunk) {
+                const size_t vis = (std::min)(r1, c0 + kChunk) - c0;
+                for (size_t j = 0; j < vis; ++j) {
+                    const size_t p = static_cast<size_t>(cl[c0 + j]);
+                    kv_load_row(t, kc + p * rb, &kf[j * D], D);
+                    kv_load_row(t, vc + p * rb, &vf[j * D], D);
+                }
+                for (size_t g = 0; g < gqa; ++g) {
+                    const size_t qi = it * gqa + g;
+                    const float* qv = q[tok] + (kvh * gqa + g) * D;
+                    float cm = -INFINITY;
+                    for (size_t j = 0; j < vis; ++j) {
+                        const float* kr = &kf[j * D];
+                        __m256 acc = _mm256_setzero_ps();
+                        for (size_t d = 0; d < D; d += 8) acc = _mm256_fmadd_ps(_mm256_loadu_ps(qv + d), _mm256_loadu_ps(kr + d), acc);
+                        sc[j] = hsum8(acc) * scale;
+                        cm = (std::max)(cm, sc[j]);
+                    }
+                    const float nm = (std::max)(pm[qi], cm);
+                    const float alpha = (pm[qi] == -INFINITY) ? 0.0f : std::exp(pm[qi] - nm);
+                    float* oq = &po[qi * D];
+                    if (alpha != 1.0f) {
+                        const __m256 va = _mm256_set1_ps(alpha);
+                        for (size_t d = 0; d < D; d += 8) _mm256_storeu_ps(oq + d, _mm256_mul_ps(_mm256_loadu_ps(oq + d), va));
+                    }
+                    float s = pd[qi] * alpha;
+                    const __m256 vnm = _mm256_set1_ps(nm);
+                    size_t j = 0;
+                    for (; j + 8 <= vis; j += 8) _mm256_storeu_ps(&sc[j], vexp8(_mm256_sub_ps(_mm256_loadu_ps(&sc[j]), vnm)));
+                    for (; j < vis; ++j) sc[j] = std::exp(sc[j] - nm);
+                    for (j = 0; j < vis; ++j) {
+                        s += sc[j];
+                        const __m256 vp = _mm256_set1_ps(sc[j]);
+                        const float* vr = &vf[j * D];
+                        for (size_t d = 0; d < D; d += 8)
+                            _mm256_storeu_ps(oq + d, _mm256_fmadd_ps(_mm256_loadu_ps(vr + d), vp, _mm256_loadu_ps(oq + d)));
+                    }
+                    pd[qi] = s;
+                    pm[qi] = nm;
+                }
+            }
+        }
+    });
+
+    for (size_t tok = 0; tok < n_tok; ++tok)
+        for (size_t kvh = 0; kvh < Hkv; ++kvh)
+            for (size_t g = 0; g < gqa; ++g) {
+                const size_t base = (tok * Hkv + kvh) * nsplit;
+                float gm = -INFINITY;
+                for (size_t sp = 0; sp < nsplit; ++sp) gm = (std::max)(gm, pm[(base + sp) * gqa + g]);
+                float* dst = out[tok] + (kvh * gqa + g) * D;
+                std::fill(dst, dst + D, 0.0f);
+                float total = 0.0f;
+                for (size_t sp = 0; sp < nsplit; ++sp) {
+                    const size_t qi = (base + sp) * gqa + g;
+                    const float mm = pm[qi];
+                    if (mm == -INFINITY) continue;
+                    const float w = std::exp(mm - gm);
+                    total += pd[qi] * w;
+                    const float* src = &po[qi * D];
+                    for (size_t d = 0; d < D; ++d) dst[d] += src[d] * w;
+                }
+                const float inv = total > 0.0f ? 1.0f / total : 0.0f;
+                for (size_t d = 0; d < D; ++d) dst[d] *= inv;
+            }
+}
+
 } // namespace winfer

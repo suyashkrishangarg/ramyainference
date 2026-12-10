@@ -254,6 +254,7 @@ const char* style_name(ChatStyle s) {
     case ChatStyle::Qwen3: return "chatml-qwen3";
     case ChatStyle::Qwen35: return "chatml-qwen3.5";
     case ChatStyle::Inkling: return "inkling2";
+    case ChatStyle::Qwen4: return "chatml-qwen4";
     }
     return "chatml";
 }
@@ -336,6 +337,7 @@ struct ServerState {
 
 // Text that closes a thinking block, as the model itself would write it.
 const char* reasoning_close(ChatStyle style) {
+    if (style == ChatStyle::Qwen4) return "</think>";
     return style == ChatStyle::Inkling ? "<|end_message|><|message_model|><|content_text|>" : "\n</think>\n\n";
 }
 
@@ -368,7 +370,7 @@ Result<std::string> request_grammar(const JsonValue& body) {
 // Thinking requested by the client; otherwise what the model's own template does by default.
 Reasoning request_reasoning(const JsonValue& body, ChatStyle style, const TemplateTraits& tr) {
     // "Thinking on" without a level: Bonsai's template means its xhigh effort, the others have one level.
-    const Reasoning on = tr.effort_instructions ? Reasoning::High : Reasoning::Low;
+    const Reasoning on = tr.effort_instructions ? Reasoning::High : style == ChatStyle::Qwen4 ? Reasoning::Medium : Reasoning::Low;
     Reasoning r = (style == ChatStyle::Inkling) ? Reasoning::High : tr.think_by_default ? on : Reasoning::Off;
     if (const JsonValue* kw = body.get("chat_template_kwargs")) {
         if (const JsonValue* et = kw->get("enable_thinking"); et && et->as_bool())
@@ -702,6 +704,9 @@ void handle_generate_on(SOCKET s, ServerState& st, const JsonValue& body, bool c
     const std::vector<std::string> stops = get_stops(body);
 
     std::vector<int32_t> ids = tok.encode(prompt, true);
+    // Models whose tokenizer adds a BOS (Nanbeige: <|im_start|>) get it in front of raw prompts, as llama.cpp and
+    // Hugging Face do; chat prompts that already start with it are left alone.
+    if (tok.add_bos_token() && tok.bos_id() >= 0 && (ids.empty() || ids[0] != tok.bos_id())) ids.insert(ids.begin(), tok.bos_id());
     if (ids.empty()) { send_error(s, 400, "Bad Request", "prompt tokenized to nothing"); return; }
     double image_ms = 0.0;
     if (!images.empty()) {

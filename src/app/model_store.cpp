@@ -34,6 +34,10 @@ const std::vector<CatalogModel>& model_catalog() {
          "good everyday assistant for 8 GB computers; sees images", "mmproj-F16.gguf", 0.672},
         {"qwen3.5-9b", "unsloth/Qwen3.5-9B-GGUF", "Qwen3.5-9B-Q4_K_M.gguf", 5.68, 8,
          "smarter, needs 8 GB or more; sees images", "mmproj-F16.gguf", 0.918},
+        {"nanbeige4.3-3b", "Nanbeige/Nanbeige4.3-3B-GGUF", "Nanbeige4.3-3B-Q4_K_M.gguf", 2.79, 6,
+         "Nanbeige 4.3 3B: strong reasoning for its size, thinks before answering"},
+        {"nanbeige4.3-3b-bf16", "Nanbeige/Nanbeige4.3-3B-GGUF", "Nanbeige4.3-3B-BF16.gguf", 8.34, 12,
+         "the same model at full (BF16) quality; slower, 12 GB or more"},
         {"bonsai-27b", "prism-ml/Ternary-Bonsai-2.5-27B-GGUF", "Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf", 6.23, 10,
          "27B model squeezed to 1.6 bits; strong, slow on laptops"},
         {"inkling-2-mini", "unsloth/Inkling-2-Mini-GGUF", "Inkling-2-Mini-UD-Q4_K_M.gguf", 16.61, 16,
@@ -285,25 +289,52 @@ int pull_from_hf(const std::string& spec, bool vision) {
     if (pick.empty()) { if (!quant.empty()) std::fprintf(stderr, "No file matches '%s'.\n", quant.c_str()); list(); return 1; }
     // Prefer the plain variant (Q4_K_M over UD-Q4_K_M): the shortest name.
     std::sort(pick.begin(), pick.end(), [](const F& a, const F& b) { return a.name.size() < b.name.size(); });
-    const F model = pick.front();
-    if (model.name.find("-of-0") != std::string::npos) {
-        std::fprintf(stderr, "%s is split into several parts, which this program cannot load yet. Pick a smaller "
-                             "quantization.\n", model.name.c_str());
-        list();
-        return 1;
+    F model = pick.front();
+    // A model split into parts (name-00001-of-00003.gguf): download every part; packing joins them.
+    std::vector<F> parts{model};
+    std::string split_prefix;
+    {
+        const std::string& n = model.name;
+        const size_t L = n.size();
+        auto digits = [&](size_t a) { for (size_t i = a; i < a + 5; ++i) if (n[i] < '0' || n[i] > '9') return false; return true; };
+        if (L > 20 && n.compare(L - 5, 5, ".gguf") == 0 && n[L - 20] == '-' && n.compare(L - 14, 4, "-of-") == 0 &&
+            digits(L - 19) && digits(L - 10)) {
+            const int count = std::atoi(n.substr(L - 10, 5).c_str());
+            split_prefix = n.substr(0, L - 20);
+            parts.clear();
+            for (int i = 1; i <= count; ++i) {
+                char suf[32];
+                std::snprintf(suf, sizeof(suf), "-%05d-of-%05d.gguf", i, count);
+                const std::string want = split_prefix + suf;
+                auto it = std::find_if(models.begin(), models.end(), [&](const F& f) { return f.name == want; });
+                if (it == models.end()) { std::fprintf(stderr, "Part %s is missing from %s.\n", want.c_str(), repo.c_str()); return 1; }
+                parts.push_back(*it);
+            }
+            model = parts.front();
+        }
     }
+    double total_size = 0.0;
+    for (const F& f : parts) total_size += f.size;
     const std::string file = model.name.substr(model.name.find_last_of('/') + 1);
     const double ram = total_ram_gb();
-    if (ram > 0.0 && model.size / 1e9 > ram * 0.9)
+    if (ram > 0.0 && total_size / 1e9 > ram * 0.9)
         std::fprintf(stderr, "Warning: %s (%.1f GB) is about as large as this computer's memory (%.0f GB). It may run "
-                             "slowly or not at all.\n", file.c_str(), model.size / 1e9, ram);
+                             "slowly or not at all.\n", file.c_str(), total_size / 1e9, ram);
+    if (parts.size() > 1)
+        std::printf("This model comes in %zu parts (%.1f GB in all). The first start joins and packs them, which needs about "
+                    "as much free disk space again.\n", parts.size(), total_size / 1e9);
     const std::string base = "https://huggingface.co/" + repo + "/resolve/main/";
-    if (!download(base + model.name + "?download=true", fs::path("models") / file, model.size, file.c_str())) return 1;
+    for (const F& part : parts) {
+        const std::string pf = part.name.substr(part.name.find_last_of('/') + 1);
+        if (!download(base + part.name + "?download=true", fs::path("models") / pf, part.size, pf.c_str())) return 1;
+    }
     if (vision && !projectors.empty()) {
         const F* pj = nullptr;
         for (const F& f : projectors) if (upper(f.name).find("F16") != std::string::npos && upper(f.name).find("BF16") == std::string::npos) pj = &f;
         if (!pj) pj = &projectors.front();
-        const std::string dest = "mmproj-" + model_base_name(fs::path(file).stem().string()) + "-F16.gguf";
+        const std::string stem = split_prefix.empty() ? fs::path(file).stem().string()
+                                                      : split_prefix.substr(split_prefix.find_last_of('/') + 1);
+        const std::string dest = "mmproj-" + model_base_name(stem) + "-F16.gguf";
         std::printf("\nThis model can also look at pictures; downloading its vision file too (skip with --no-vision).\n");
         if (!download(base + pj->name + "?download=true", fs::path("models") / dest, pj->size, dest.c_str()))
             std::fprintf(stderr, "(the model works without it; only image input needs it)\n");

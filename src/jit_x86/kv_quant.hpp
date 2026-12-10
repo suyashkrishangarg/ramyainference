@@ -33,4 +33,11 @@ void attn_quant_small(ComputePool& pool, KvCacheType t, const float* q, const ui
                       float* out, size_t n_tokens, size_t pos0, size_t n_q_heads, size_t n_kv_heads, size_t head_dim,
                       size_t max_seq, float scale);
 
+// Sparse attention (Qwen4 QSA): token i attends to the cached positions cells[i][0 .. n_cells[i]) (ascending) of its
+// own cache (k_cache[i] / v_cache[i]: one layer, [kv_head][max_seq] rows). q[i] / out[i]: [n_q_heads][head_dim].
+// Works for every cache type, BF16 included.
+void attn_cells(ComputePool& pool, KvCacheType t, size_t n_tok, const float* const* q, const uint8_t* const* k_cache,
+                const uint8_t* const* v_cache, const int32_t* const* cells, const uint32_t* n_cells, float* const* out,
+                size_t n_q_heads, size_t n_kv_heads, size_t head_dim, size_t max_seq, float scale);
+
 } // namespace winfer

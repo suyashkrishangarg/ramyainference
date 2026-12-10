@@ -9,6 +9,8 @@
 #include "kernels/ref_kernels.hpp"
 #include "kernels/kquant.hpp"
 #include "kernels/nvfp4.hpp"
+#include "kernels/bf16.hpp"
+#include "kernels/iq4.hpp"
 #include "tokenizer/tokenizer.hpp"
 
 #include <chrono>
@@ -608,6 +610,118 @@ bool test_f16_value_projection() {
     return true;
 }
 
+bool test_bf16_kernels() {
+    std::printf("Test BF16: RowPanel8 BF16 x f32 matmul (decode + tiled prefill) and normal RoPE...\n");
+    std::mt19937 rng(4243);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    auto to_bf16 = [](float f) { uint32_t u; std::memcpy(&u, &f, 4); u += 0x7FFFu + ((u >> 16) & 1u); return static_cast<uint16_t>(u >> 16); };
+    double worst = 0.0;
+    for (size_t cols : {8, 13, 64, 600, 1030}) for (size_t rows : {1, 7, 8, 13, 24, 40}) {
+        std::vector<uint16_t> raw(rows * cols);
+        for (auto& v : raw) v = to_bf16(dist(rng));
+        std::vector<uint8_t> packed(rows * cols * sizeof(uint16_t));
+        pack_rowpanel8(reinterpret_cast<const uint8_t*>(raw.data()), packed.data(), cols, rows, GGMLType::BF16);
+        const uint16_t* W = reinterpret_cast<const uint16_t*>(packed.data());
+        for (size_t M : {1, 2, 4, 5, 6, 13, 50, 97}) {
+            std::vector<float> x(M * cols), ref(M * rows), ref2(M * rows);
+            for (auto& v : x) v = dist(rng);
+            for (size_t t = 0; t < M; ++t) for (size_t r = 0; r < rows; ++r) {
+                double sum = 0.0;
+                for (size_t k = 0; k < cols; ++k) sum += double(bf16_to_f32(raw[r * cols + k])) * x[t * cols + k];
+                ref[t * rows + r] = static_cast<float>(sum);
+            }
+            matmul_bf16_f32_ref(W, x.data(), M, cols, rows, ref2.data());
+            CHECK(std::memcmp(ref.data(), ref2.data(), ref.size() * sizeof(float)) == 0, "BF16 panel reference differs from row-major reference");
+            for (int nth : {1, 4}) {
+                ComputePool pool;
+                CHECK(static_cast<bool>(pool.init(nth)), "BF16 pool init");
+                std::vector<float> y(M * rows, -99.0f);
+                matmul_bf16_f32(pool, W, x.data(), M, cols, rows, y.data());
+                for (size_t i = 0; i < y.size(); ++i) {
+                    const double err = std::fabs(double(y[i]) - ref[i]);
+                    worst = (std::max)(worst, err);
+                    CHECK(err <= 1e-5 * (1.0 + std::sqrt(double(cols))), "BF16 matmul differs from reference");
+                }
+                pool.shutdown();
+            }
+        }
+    }
+    // Normal (adjacent-pair) RoPE: pair (2i, 2i+1) rotated by pos * base^(-2i/d); NeoX of the de-interleaved vector must match.
+    for (size_t D : {64, 128}) {
+        std::vector<float> a(2 * D), b(2 * D);
+        for (auto& v : a) v = dist(rng);
+        for (size_t h = 0; h < 2; ++h) for (size_t i = 0; i < D / 2; ++i) {
+            b[h * D + i] = a[h * D + 2 * i];
+            b[h * D + i + D / 2] = a[h * D + 2 * i + 1];
+        }
+        rope_norm_f32_ref(a.data(), 2, D, D, 777, 1.2e8f);
+        rope_neox_f32_ref(b.data(), 2, D, D, 777, 1.2e8f);
+        for (size_t h = 0; h < 2; ++h) for (size_t i = 0; i < D / 2; ++i) {
+            CHECK(a[h * D + 2 * i] == b[h * D + i] && a[h * D + 2 * i + 1] == b[h * D + i + D / 2], "normal RoPE != permuted NeoX RoPE");
+        }
+    }
+    std::printf("  PASS (odd shapes, tails, batches 1..97, 1/4 threads; worst abs err %.2e; RoPE pairs exact)\n", worst);
+    return true;
+}
+
+bool test_iq4_xs_kernels() {
+    std::printf("Test IQ4_XS: RowPanel8 kernel vs integer reference (bit-exact) vs float dequantization...\n");
+    std::mt19937 rng(9157);
+    std::uniform_int_distribution<int> byte(0, 255);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    for (size_t cols : {256, 768}) for (size_t rows : {8, 13, 24}) {
+        const size_t n_sb = cols / 256, rb = n_sb * 136;
+        std::vector<uint8_t> raw(rows * rb);
+        for (auto& b : raw) b = static_cast<uint8_t>(byte(rng));
+        for (size_t r = 0; r < rows; ++r) for (size_t sb = 0; sb < n_sb; ++sb) {
+            const uint16_t d = fp32_to_fp16(0.001f + 0.01f * std::fabs(dist(rng)));
+            std::memcpy(raw.data() + r * rb + sb * 136, &d, 2);
+        }
+        std::vector<uint8_t> packed(raw.size());
+        pack_rowpanel8(raw.data(), packed.data(), cols, rows, GGMLType::IQ4_XS);
+        for (size_t M : {1, 3, 70}) {
+            std::vector<float> x(M * cols);
+            for (auto& v : x) v = dist(rng);
+            Q8ActBatch act;
+            prepare_q8k_activations(x.data(), M, cols, act, nullptr);
+            std::vector<float> ref(M * rows), got(M * rows, -9.0f), deq(cols);
+            matmul_iq4_xs_ref(raw.data(), act, ref.data(), cols, rows);
+            ComputePool pool;
+            CHECK(static_cast<bool>(pool.init(4)), "IQ4 pool init");
+            matmul_iq4_xs_rowpanel8(pool, packed.data(), act, got.data(), cols, rows);
+            CHECK(std::memcmp(ref.data(), got.data(), ref.size() * sizeof(float)) == 0, "IQ4_XS kernel != integer reference");
+            if (rows % 8 == 0) {
+                // The fused MoE path: IQ4_XS as a matmul_kq_multi target (interleaved tiles with JIT, plain without).
+                for (int jit = 0; jit < 2; ++jit) {
+                    JitCodeArena arena; arena.init();
+                    JitKernels jk;
+                    if (jit) jk.init(arena, probe_cpu_features());
+                    Q8ActBatch a2;
+                    prepare_q8k_activations(x.data(), M, cols, a2, nullptr);
+                    std::vector<float> got2(M * rows * 2, -9.0f);
+                    KqTarget tg[2] = {{packed.data(), &a2, got2.data(), cols, rows, GGMLType::IQ4_XS},
+                                      {packed.data(), &a2, got2.data() + M * rows, cols, rows, GGMLType::IQ4_XS}};
+                    matmul_kq_multi(pool, jk, tg, 2);
+                    CHECK(std::memcmp(ref.data(), got2.data(), ref.size() * sizeof(float)) == 0 &&
+                          std::memcmp(ref.data(), got2.data() + M * rows, ref.size() * sizeof(float)) == 0,
+                          "IQ4_XS via matmul_kq_multi != reference");
+                }
+            }
+            pool.shutdown();
+            for (size_t r = 0; r < rows; ++r) {
+                dequantize_row_iq4_xs(raw.data() + r * rb, deq.data(), cols);
+                for (size_t t = 0; t < M; ++t) {
+                    double s = 0.0, mag = 0.0;
+                    for (size_t k = 0; k < cols; ++k) { s += double(deq[k]) * x[t * cols + k]; mag += std::fabs(double(deq[k]) * x[t * cols + k]); }
+                    CHECK(std::fabs(s - ref[t * rows + r]) <= 0.02 * mag + 1e-4, "IQ4_XS reference far from float dot");
+                }
+            }
+        }
+    }
+    std::printf("  PASS (partial panels, 1/3/70 tokens; kernel and fused multi-target bit-exact; within Q8_K rounding of the float dot)\n");
+    return true;
+}
+
 bool test_nvfp4_kernels() {
     std::printf("Test N: NVFP4 P_ROWPANEL8 bijection, LUT, AVX_VNNI/AVX2/Scalar parity & multi-target...\n");
     // 1. Check UE4M3 LUT spot values against known E4M3 exponent/mantissa encoding
@@ -818,6 +932,12 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--f16-only") == 0) {
         return test_f16_value_projection() ? 0 : 1;
     }
+    if (argc == 2 && std::strcmp(argv[1], "--iq4-only") == 0) {
+        return test_iq4_xs_kernels() ? 0 : 1;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--bf16-only") == 0) {
+        return test_bf16_kernels() ? 0 : 1;
+    }
     if (argc == 2 && std::strcmp(argv[1], "--nvfp4-only") == 0) {
         return test_nvfp4_kernels() ? 0 : 1;
     }
@@ -831,6 +951,8 @@ int main(int argc, char** argv) {
     if (!test_hadamard_and_gdn_perm()) return 1;
     if (!test_kquant_kernels()) return 1;
     if (!test_f16_value_projection()) return 1;
+    if (!test_bf16_kernels()) return 1;
+    if (!test_iq4_xs_kernels()) return 1;
     if (!test_nvfp4_kernels()) return 1;
     if (!test_inkling2_tokenizer()) return 1;
     std::printf("ALL EXECUTED SLICE 3A KERNEL TESTS PASSED (see SKIP lines for unavailable models).\n");

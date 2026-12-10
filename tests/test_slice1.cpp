@@ -11,8 +11,10 @@
 #include "platform/os.hpp"
 #include <cmath>
 #include <cstdio>
+#include <algorithm>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <numeric>
 #include <random>
 #include <vector>
@@ -310,6 +312,98 @@ int test_memory_governor() {
     return 0;
 }
 
+// Writes `src` as two split parts (<prefix>-00001-of-00002.gguf / -00002-...), the way gguf-split does: part 1 has the
+// metadata plus split.no / split.count / split.tensors.count and the first `k` tensors, part 2 only the split keys.
+bool write_split_parts(const std::wstring& src, const std::wstring& prefix, size_t k) {
+    auto gf = GGUFFile::open(src);
+    if (!gf || gf->tensors.size() < 2) return false;
+    std::vector<uint8_t> all(static_cast<size_t>(gf->file_bytes));
+    {
+        std::ifstream f(std::filesystem::path(src), std::ios::binary);
+        if (!f.read(reinterpret_cast<char*>(all.data()), static_cast<std::streamsize>(all.size()))) return false;
+    }
+    // The metadata ends where the first tensor record (u64 name length + name) starts.
+    const std::string& n0 = gf->tensors[0].name;
+    std::vector<uint8_t> pat(8 + n0.size());
+    const uint64_t l0 = n0.size();
+    std::memcpy(pat.data(), &l0, 8);
+    std::memcpy(pat.data() + 8, n0.data(), n0.size());
+    auto it = std::search(all.begin() + 24, all.begin() + static_cast<ptrdiff_t>(gf->data_offset), pat.begin(), pat.end());
+    if (it == all.begin() + static_cast<ptrdiff_t>(gf->data_offset)) return false;
+    const size_t kv_end = static_cast<size_t>(it - all.begin());
+    uint64_t n_kv = 0;
+    std::memcpy(&n_kv, all.data() + 16, 8);
+    const uint64_t align = gf->alignment;
+    auto put = [](std::vector<uint8_t>& v, const void* d, size_t n) { const uint8_t* b = static_cast<const uint8_t*>(d); v.insert(v.end(), b, b + n); };
+    auto put_kv = [&](std::vector<uint8_t>& v, const std::string& key, uint32_t type, const void* val, size_t n) {
+        const uint64_t kl = key.size();
+        put(v, &kl, 8); put(v, key.data(), key.size()); put(v, &type, 4); put(v, val, n);
+    };
+    const uint64_t n_all = gf->tensors.size();
+    for (int part = 0; part < 2; ++part) {
+        const size_t t0 = part == 0 ? 0 : k, t1 = part == 0 ? k : static_cast<size_t>(n_all);
+        std::vector<uint8_t> h(all.begin(), all.begin() + 8);
+        const uint64_t nt = t1 - t0, nk = (part == 0 ? n_kv : 0) + 3;
+        put(h, &nt, 8); put(h, &nk, 8);
+        if (part == 0) h.insert(h.end(), all.begin() + 24, all.begin() + static_cast<ptrdiff_t>(kv_end));
+        const uint16_t no = static_cast<uint16_t>(part), cnt = 2;
+        const int32_t tc = static_cast<int32_t>(n_all);
+        put_kv(h, "split.no", 2, &no, 2);
+        put_kv(h, "split.count", 2, &cnt, 2);
+        put_kv(h, "split.tensors.count", 5, &tc, 4);
+        uint64_t cur = 0;
+        for (size_t i = t0; i < t1; ++i) {
+            const GGUFTensorInfo& t = gf->tensors[i];
+            const uint64_t nl = t.name.size();
+            put(h, &nl, 8); put(h, t.name.data(), t.name.size()); put(h, &t.ndims, 4);
+            for (uint32_t d = 0; d < t.ndims; ++d) put(h, &t.dims[d], 8);
+            const uint32_t ty = static_cast<uint32_t>(t.type);
+            put(h, &ty, 4);
+            cur = align_up(cur, align);
+            put(h, &cur, 8);
+            cur += t.byte_size;
+        }
+        h.resize(static_cast<size_t>(align_up(h.size(), align)), 0);
+        for (size_t i = t0; i < t1; ++i) {
+            const GGUFTensorInfo& t = gf->tensors[i];
+            h.resize(static_cast<size_t>(align_up(h.size(), align)), 0);
+            h.insert(h.end(), all.begin() + static_cast<ptrdiff_t>(t.file_offset), all.begin() + static_cast<ptrdiff_t>(t.file_offset + t.byte_size));
+        }
+        const std::wstring path = prefix + (part == 0 ? L"-00001-of-00002.gguf" : L"-00002-of-00002.gguf");
+        std::ofstream o(std::filesystem::path(path), std::ios::binary | std::ios::trunc);
+        if (!o.write(reinterpret_cast<const char*>(h.data()), static_cast<std::streamsize>(h.size()))) return false;
+    }
+    return true;
+}
+
+int test_split_gguf(const std::wstring& gguf, const Sha256Digest& sha) {
+    // A model split in two parts: joining them gives back the original file byte for byte, and packing the first
+    // part packs the whole model (same source checksum as packing the single file).
+    const std::wstring prefix = L"models/_split_test";
+    CHECK(write_split_parts(gguf, prefix, 40), "writing the split test parts");
+    std::wstring pre;
+    uint32_t idx = 0, cnt = 0;
+    CHECK(split_gguf_name(prefix + L"-00001-of-00002.gguf", pre, idx, cnt) && pre == prefix && idx == 1 && cnt == 2,
+          "split_gguf_name parses -00001-of-00002");
+    CHECK(!split_gguf_name(L"models/plain.gguf", pre, idx, cnt), "a plain name is not a split name");
+    CHECK(default_packed_path(prefix + L"-00001-of-00002.gguf") == prefix + L".packed", "split .packed name drops the part number");
+    const std::wstring merged = L"models/_split_test_merged.gguf";
+    auto mr = merge_split_gguf(prefix + L"-00001-of-00002.gguf", merged);
+    CHECK(mr.has_value(), mr ? "ok" : mr.error().message.c_str());
+    auto msha = sha256_file(merged);
+    CHECK(msha.has_value() && *msha == sha, "joined split GGUF differs from the original");
+    CHECK(!merge_split_gguf(prefix + L"-00002-of-00002.gguf", merged).has_value(), "merging from part 2 is refused");
+    const std::wstring packed = L"models/_split_test.packed";
+    auto pst = pack_gguf_sidecar(prefix + L"-00001-of-00002.gguf", packed);
+    CHECK(pst.has_value(), pst ? "ok" : pst.error().message.c_str());
+    CHECK(pst->source_sha256 == sha, "packing the split model records the joined file's checksum");
+    CHECK(GetFileAttributesW((packed + L".merged.gguf").c_str()) == INVALID_FILE_ATTRIBUTES, "temporary joined file removed");
+    for (const std::wstring& f : {prefix + L"-00001-of-00002.gguf", prefix + L"-00002-of-00002.gguf", merged, packed})
+        DeleteFileW(f.c_str());
+    std::printf("    PASS: split GGUF (2 parts) joins byte-identically and packs directly\n");
+    return 0;
+}
+
 int test_real_qwen_pack_and_unpack() {
     // Real-model round trip without keeping a .gguf on disk: packed -> GGUF -> packed -> GGUF, all byte-identical.
     const std::wstring packed_path = L"models/Qwen3.5-0.8B-Q8_0.packed";
@@ -337,6 +431,7 @@ int test_real_qwen_pack_and_unpack() {
     CHECK(u2.has_value(), u2 ? "ok" : u2.error().message.c_str());
     auto sha2 = sha256_file(gguf2);
     CHECK(sha2.has_value() && *sha2 == *sha1, "Re-packed then unpacked GGUF SHA-256 != original!");
+    if (test_split_gguf(gguf1, *sha1) != 0) return 1;
 
     DeleteFileW(gguf1.c_str());
     DeleteFileW(packed2.c_str());

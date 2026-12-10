@@ -28,6 +28,7 @@ enum class ChatStyle {
     Qwen3,   // ChatML; with thinking on the model opens <think> itself
     Qwen35,  // ChatML; with thinking on the prompt ends in "<think>\n" (Qwen3.5 / Bonsai template)
     Inkling, // <|message_user|><|content_text|>...<|end_message|>
+    Qwen4,   // ChatML; a first system turn states the reasoning effort; the prompt ends in "<think>"
 };
 
 // How a model's chat template differs within its family, read from the template text (so a new fine-tune with
@@ -39,7 +40,9 @@ struct TemplateTraits {
     bool effort_instructions = false; // a system line per reasoning effort: low / medium / xhigh (Bonsai)
     bool json_scalar_args = false;    // non-string tool-call values written as JSON (true), not Python (True)
     bool merge_system = false;        // "developer" = system; two leading system messages merged (Qwen3.6)
+    bool nanbeige = false;            // Nanbeige4.3: own default system prompts, untrimmed system text, XML tool help
 };
+bool is_nanbeige_template(const std::string& tmpl);
 TemplateTraits detect_template_traits(ChatStyle style, const std::string& tmpl);
 
 struct EngineOptions {
@@ -185,6 +188,8 @@ std::string assistant_turn_end(ChatStyle style);
 // `first_turn` = no user message yet (Inkling emits its effort line before the first non-system message).
 std::string render_user_turn(ChatStyle style, const std::string& user_text, Reasoning reasoning, bool first_turn);
 std::string render_system(ChatStyle style, const std::string& system_text);
+// Qwen4's first system turn ("Reasoning effort is set to high."); chat_cli starts the conversation with it.
+std::string qwen4_effort_system(Reasoning reasoning);
 
 // Streaming reply splitter. feed() takes each generated token; it returns the new answer/thinking text.
 class ReplyParser {

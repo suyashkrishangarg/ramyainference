@@ -54,6 +54,14 @@ private:
     PreFlavor pre_flavor_ = PreFlavor::Qwen2;
     bool      ignore_merges_ = false;
     bool      add_bos_token_ = false;
+    // SentencePiece (tokenizer.ggml.model = "llama"): score-driven merges over "\xE2\x96\x81"-escaped text with
+    // <0xXX> byte fallback, as llama.cpp's SPM tokenizer.
+    bool      spm_ = false;
+    bool      spm_add_space_prefix_ = true;
+    bool      spm_prepend_first_ = false; // metaspace prepend_scheme "first": only the text's first fragment
+    std::vector<float> scores_;
+    int32_t   spm_byte_ids_[256];
+    void spm_encode_fragment(std::string_view text, std::vector<int32_t>& out) const;
 
     mutable std::once_flag tables_once_;
     mutable std::vector<std::string> token_bytes_;

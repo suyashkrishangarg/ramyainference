@@ -4,7 +4,10 @@
 #include "platform/os.hpp"
 #include <xxhash.h>
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
+#include <cwchar>
+#include <filesystem>
 #include <map>
 
 namespace winfer {
@@ -19,7 +22,7 @@ bool is_rowpanel8_candidate(const GGUFTensorInfo& t, bool allow_3d = false) {
     } else if (t.ndims != 2 || t.dims[1] < 8) {
         return false;
     }
-    if (t.name == "token_embd.weight") return false;
+    if (t.name == "token_embd.weight" || t.name == "per_layer_token_embd.weight") return false; // row gathers
     const auto tr = ggml_type_traits(t.type);
     if (t.type == GGMLType::PTQ1_0 && (t.dims[1] % 8) != 0) return false; // repack needs whole panels
     if (is_kquant(t.type) && (t.dims[1] % 8) != 0) return false;
@@ -44,6 +47,9 @@ uint32_t parse_block_layer(std::string_view name, uint32_t& group_layer) {
         }
     }
     group_layer = 0xFFFFFFFFu;
+    // The n-gram embedding table (Qwen4 PLE, ~11 GB) gets a group of its own so group 0 (pinned head tensors)
+    // stays small; rows are read on demand.
+    if (name == "per_layer_token_embd.weight") return kWpkGroupPerLayerEmbd;
     return 0;
 }
 
@@ -590,7 +596,185 @@ const WpkTensor* PackedFile::find_tensor(std::string_view name) const {
     return nullptr;
 }
 
+bool split_gguf_name(const std::wstring& path, std::wstring& prefix, uint32_t& idx, uint32_t& count) {
+    // "<prefix>-00001-of-00003.gguf"
+    static const std::wstring kTail = L".gguf";
+    constexpr size_t kLen = 20; // "-NNNNN-of-MMMMM.gguf"
+    if (path.size() <= kLen || !path.ends_with(kTail)) return false;
+    const std::wstring s = path.substr(path.size() - kLen);
+    if (s[0] != L'-' || s.compare(6, 4, L"-of-") != 0) return false;
+    uint32_t a = 0, b = 0;
+    for (size_t i = 1; i < 6; ++i) { if (s[i] < L'0' || s[i] > L'9') return false; a = a * 10 + uint32_t(s[i] - L'0'); }
+    for (size_t i = 10; i < 15; ++i) { if (s[i] < L'0' || s[i] > L'9') return false; b = b * 10 + uint32_t(s[i] - L'0'); }
+    if (a == 0 || b == 0 || a > b) return false;
+    prefix = path.substr(0, path.size() - kLen);
+    idx = a;
+    count = b;
+    return true;
+}
+
+std::wstring default_packed_path(const std::wstring& gguf) {
+    std::wstring prefix;
+    uint32_t idx = 0, cnt = 0;
+    if (split_gguf_name(gguf, prefix, idx, cnt) && cnt > 1) return prefix + L".packed";
+    std::filesystem::path p(gguf);
+    p.replace_extension(L".packed");
+    return p.wstring();
+}
+
+namespace {
+// Skips one GGUF metadata value of type t at p (bounds-checked against end). Returns false on malformed input.
+bool skip_gguf_value(const uint8_t*& p, const uint8_t* end, uint32_t t) {
+    auto need = [&](size_t n) { return size_t(end - p) >= n; };
+    static const uint8_t kSize[13] = {1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8};
+    if (t > 12) return false;
+    if (t == 8) {
+        if (!need(8)) return false;
+        uint64_t n; std::memcpy(&n, p, 8); p += 8;
+        if (!need(n)) return false;
+        p += n;
+        return true;
+    }
+    if (t == 9) {
+        if (!need(12)) return false;
+        uint32_t et; uint64_t n;
+        std::memcpy(&et, p, 4); std::memcpy(&n, p + 4, 8); p += 12;
+        if (et == 8 || et == 9) {
+            for (uint64_t i = 0; i < n; ++i) if (!skip_gguf_value(p, end, et)) return false;
+            return true;
+        }
+        if (et > 12) return false;
+        const uint64_t bytes = n * kSize[et];
+        if (!need(bytes)) return false;
+        p += bytes;
+        return true;
+    }
+    if (!need(kSize[t])) return false;
+    p += kSize[t];
+    return true;
+}
+} // namespace
+
+Result<void> merge_split_gguf(const std::wstring& first_part, const std::wstring& out_gguf) {
+    std::wstring prefix;
+    uint32_t idx = 0, cnt = 0;
+    if (!split_gguf_name(first_part, prefix, idx, cnt) || cnt < 2) return fail("Not a split GGUF name (-00001-of-0000N.gguf)");
+    if (idx != 1) return fail("Pass the first part of a split GGUF (-00001-of-...)");
+    auto part_path = [&](uint32_t i) {
+        wchar_t buf[32];
+        std::swprintf(buf, 32, L"-%05u-of-%05u.gguf", i, cnt);
+        return prefix + buf;
+    };
+    std::vector<GGUFFile> parts;
+    for (uint32_t i = 1; i <= cnt; ++i) {
+        auto g = GGUFFile::open(part_path(i));
+        if (!g) return fail("Cannot open split part " + std::to_string(i) + " of " + std::to_string(cnt) + ": " + g.error().message);
+        parts.push_back(std::move(*g));
+    }
+    const uint64_t align = parts[0].alignment ? parts[0].alignment : 32;
+
+    // Part 1's metadata minus the split.* keys, copied byte for byte.
+    HANDLE h1 = CreateFileW(parts[0].path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h1 == INVALID_HANDLE_VALUE) return fail("Cannot open split part 1");
+    std::vector<uint8_t> hdr(static_cast<size_t>(parts[0].data_offset));
+    auto rr = read_at(h1, 0, hdr.data(), hdr.size());
+    CloseHandle(h1);
+    if (!rr) return rr.error();
+    if (hdr.size() < 24 || std::memcmp(hdr.data(), "GGUF", 4) != 0) return fail("Split part 1 is not a GGUF file");
+    uint32_t version; uint64_t n_kv;
+    std::memcpy(&version, hdr.data() + 4, 4);
+    std::memcpy(&n_kv, hdr.data() + 16, 8);
+    const uint8_t* p = hdr.data() + 24;
+    const uint8_t* end = hdr.data() + hdr.size();
+    std::vector<uint8_t> kv_out;
+    uint64_t kv_kept = 0;
+    for (uint64_t i = 0; i < n_kv; ++i) {
+        const uint8_t* rec = p;
+        if (size_t(end - p) < 8) return fail("Malformed split GGUF metadata");
+        uint64_t klen; std::memcpy(&klen, p, 8);
+        if (size_t(end - p) < 12 + klen) return fail("Malformed split GGUF metadata");
+        const std::string key(reinterpret_cast<const char*>(p + 8), static_cast<size_t>(klen));
+        p += 8 + klen;
+        uint32_t t; std::memcpy(&t, p, 4); p += 4;
+        if (!skip_gguf_value(p, end, t)) return fail("Malformed split GGUF metadata value: " + key);
+        if (key.rfind("split.", 0) == 0) continue;
+        kv_out.insert(kv_out.end(), rec, p);
+        ++kv_kept;
+    }
+
+    // Tensor directory over all parts, data laid out in part order.
+    std::vector<uint8_t> dir;
+    auto put = [&](const void* d, size_t n) { const uint8_t* b = static_cast<const uint8_t*>(d); dir.insert(dir.end(), b, b + n); };
+    uint64_t n_tensors = 0, cursor = 0;
+    for (const GGUFFile& g : parts) {
+        for (const GGUFTensorInfo& t : g.tensors) {
+            const uint64_t nl = t.name.size();
+            put(&nl, 8); put(t.name.data(), t.name.size());
+            put(&t.ndims, 4);
+            for (uint32_t d = 0; d < t.ndims; ++d) put(&t.dims[d], 8);
+            const uint32_t ty = static_cast<uint32_t>(t.type);
+            put(&ty, 4);
+            cursor = align_up(cursor, align);
+            put(&cursor, 8);
+            cursor += t.byte_size;
+            ++n_tensors;
+        }
+    }
+    std::vector<uint8_t> head;
+    head.insert(head.end(), hdr.data(), hdr.data() + 8); // magic + version
+    head.insert(head.end(), reinterpret_cast<const uint8_t*>(&n_tensors), reinterpret_cast<const uint8_t*>(&n_tensors) + 8);
+    head.insert(head.end(), reinterpret_cast<const uint8_t*>(&kv_kept), reinterpret_cast<const uint8_t*>(&kv_kept) + 8);
+    head.insert(head.end(), kv_out.begin(), kv_out.end());
+    head.insert(head.end(), dir.begin(), dir.end());
+    head.resize(static_cast<size_t>(align_up(head.size(), align)), 0);
+
+    const std::wstring tmp = out_gguf + L".tmp";
+    HANDLE hd = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (hd == INVALID_HANDLE_VALUE) return fail("Cannot create merged GGUF");
+    auto bail = [&](const Error& e) -> Result<void> { CloseHandle(hd); DeleteFileW(tmp.c_str()); return e; };
+    if (auto r = write_all(hd, head.data(), head.size()); !r) return bail(r.error());
+    std::vector<uint8_t> buf(size_t(64) << 20);
+    uint64_t written = 0;
+    for (const GGUFFile& g : parts) {
+        HANDLE hs = CreateFileW(g.path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (hs == INVALID_HANDLE_VALUE) return bail(Error{"Cannot open split part for reading"});
+        for (const GGUFTensorInfo& t : g.tensors) {
+            const uint64_t pad = align_up(written, align) - written;
+            if (pad) {
+                std::memset(buf.data(), 0, static_cast<size_t>(pad));
+                if (auto r = write_all(hd, buf.data(), static_cast<size_t>(pad)); !r) { CloseHandle(hs); return bail(r.error()); }
+                written += pad;
+            }
+            for (uint64_t d = 0; d < t.byte_size;) {
+                const size_t n = static_cast<size_t>((std::min<uint64_t>)(buf.size(), t.byte_size - d));
+                if (auto r = read_at(hs, t.file_offset + d, buf.data(), n); !r) { CloseHandle(hs); return bail(r.error()); }
+                if (auto r = write_all(hd, buf.data(), n); !r) { CloseHandle(hs); return bail(r.error()); }
+                d += n;
+            }
+            written += t.byte_size;
+        }
+        CloseHandle(hs);
+    }
+    FlushFileBuffers(hd);
+    CloseHandle(hd);
+    if (auto r = posix_replace_rename(tmp, out_gguf); !r) { DeleteFileW(tmp.c_str()); return r.error(); }
+    return {};
+}
+
 Result<PackStats> pack_gguf_sidecar(const std::wstring& src_gguf, const std::wstring& out_packed) {
+    {
+        std::wstring prefix;
+        uint32_t idx = 0, cnt = 0;
+        if (split_gguf_name(src_gguf, prefix, idx, cnt) && cnt > 1) {
+            // Split model: join the parts into one temporary GGUF next to the output, pack that, then delete it.
+            const std::wstring merged = out_packed + L".merged.gguf";
+            std::fprintf(stderr, "Joining %u split parts into one file first (temporary, deleted afterwards)...\n", cnt);
+            if (auto r = merge_split_gguf(src_gguf, merged); !r) return r.error();
+            auto st = pack_gguf_sidecar(merged, out_packed);
+            DeleteFileW(merged.c_str());
+            return st;
+        }
+    }
     auto gf_r = GGUFFile::open(src_gguf);
     if (!gf_r) return gf_r.error();
     const auto& gf = *gf_r;

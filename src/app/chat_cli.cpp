@@ -203,7 +203,9 @@ int run_chat(const ChatOptions& co) {
     std::vector<VisionImage> conv_images;    // the images in `history`, in order
     std::vector<VisionImage> pending_images; // added with /image, sent with the next message
     auto reset = [&] {
-        history = system_text.empty() ? std::vector<int32_t>{} : tok.encode(render_system(style, system_text), true);
+        std::string head = style == ChatStyle::Qwen4 ? qwen4_effort_system(reasoning) : std::string();
+        if (!system_text.empty()) head += render_system(style, system_text);
+        history = head.empty() ? std::vector<int32_t>{} : tok.encode(head, true);
         first_turn = true;
         conv_images.clear();
     };

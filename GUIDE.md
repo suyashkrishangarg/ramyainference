@@ -134,8 +134,8 @@ the files the page has. The model must be a GGUF file of a kind this program sup
 | Your computer's memory | Good choice | Download |
 |---|---|---|
 | 4 GB | `qwen3.5-0.8b` (fast, simple answers) or `qwen3.5-2b` (a bit smarter) | 0.8–2 GB |
-| 8 GB | `qwen3.5-4b` (good everyday assistant) | 2.7 GB |
-| 16 GB or more | `qwen3.5-9b`, or the big `inkling-2-mini` / `qwen3.6-35b-a3b` (slower, smartest) | 5.7–22 GB |
+| 8 GB | `qwen3.5-4b` (good everyday assistant) or `nanbeige4.3-3b` (strong at reasoning, thinks first) | 2.7–2.8 GB |
+| 16 GB or more | `qwen3.5-9b`, or the big `inkling-2-mini` / `qwen3.6-35b-a3b` / `unsloth/Qwen4-35B-A3B-GGUF` (slower, smartest) | 5.7–35 GB |
 
 If you have more than one model, `ramyainfer chat` and `ramyainfer web` show a numbered list. Type the number and press
 Enter. To pick one directly: `ramyainfer chat -m models\Qwen3.5-4B-Q4_K_M.gguf`.
@@ -162,7 +162,7 @@ Enter. To pick one directly: `ramyainfer chat -m models\Qwen3.5-4B-Q4_K_M.gguf`.
 | "No model found yet" | Type `ramyainfer pull qwen3.5-0.8b`, then `ramyainfer chat`. |
 | The download stopped | Run the same `pull` command again: it continues. |
 | "too big for this computer" | Pick a smaller model from `ramyainfer pull`. |
-| Answers are very slow | Use a smaller model. Plug in a laptop's charger (on battery it runs slower). Close other big programs. |
+| Answers are very slow | Use a smaller model. Plug in a laptop's charger (on battery it runs slower). Close other big programs. The program runs at low priority so the PC stays usable; if nothing else is running and you want every bit of speed, add `--priority normal`. |
 | "Cannot listen on 127.0.0.1:8080" | The web chat is already open in another black window. Use that one, or type `ramyainfer web --port 8081`. |
 | The answer is cut off | Type `continue`, or start with a larger limit: `ramyainfer chat -n 4096`. |
 | Wrong or silly answers | Small models make mistakes (the tiny `qwen3.5-0.8b` even gets some sums wrong). Try a bigger model or `--think low`. |
@@ -177,9 +177,14 @@ Enter. To pick one directly: `ramyainfer chat -m models\Qwen3.5-4B-Q4_K_M.gguf`.
 
 - **Architectures:** `qwen3` (dense Qwen3), `qwen35` (Qwen3.5 Gated DeltaNet hybrids, incl. Ternary Bonsai with Prism
   Hadamard and MTP), `qwen3moe` (Qwen3 MoE), `qwen35moe` (Qwen3.5/3.6 hybrid DeltaNet + MoE, e.g. Qwen3.6-35B-A3B),
-  `inkling2`, `inkling2_loop` (Inkling 2 Mini).
-- **Weight formats:** `Q8_0`, `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K`, `NVFP4`, `PQ2_0`, `PTQ1_0`, `F32`/`BF16`. Not yet:
-  `IQ*`, `Q2_K`, `Q3_K`.
+  `inkling2`, `inkling2_loop` (Inkling 2 Mini), `nanbeige` (Nanbeige4.3-3B: 22 layers run twice with shared weights,
+  SentencePiece tokenizer; BF16, Q8_0 and Q4_K_M files), `qwen4exp` (Qwen4-35B-A3B: 4 parallel residual streams
+  ("hyper-connections"), an n-gram memory table at layer 1, and QSA sparse attention: past 2,048 tokens each attention
+  layer reads only the 2,048 earlier positions a small indexer scores highest, so long conversations stay fast).
+- **Weight formats:** `Q8_0`, `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS`, `IQ4_NL`, `NVFP4`, `PQ2_0`, `PTQ1_0`,
+  `F32`/`BF16`. Not yet: other `IQ*` types, `Q2_K`, `Q3_K`.
+- **Split files:** a model published in parts (`name-00001-of-00002.gguf`, `…-00002-of-00002.gguf`) is joined
+  automatically when you `pack` (or first open) part 1; keep all parts in the same folder.
 - **Pictures:** Qwen3.5 dense models with their Qwen3-VL vision projector (`mmproj-*.gguf`,
   `clip.projector_type = qwen3vl_merger`, F16/BF16/F32), tested with the 0.8B and 2B projectors.
 - **CPU:** x86-64 with AVX2 + FMA + F16C. AVX-VNNI (Intel 12th gen and newer) is used automatically.
@@ -233,7 +238,7 @@ Built programs in `build/`:
 | `web [-m model]` | server + opens the chat page in the browser |
 | `serve [-m model]` | OpenAI-compatible HTTP server (and the chat page at `/`) |
 | `pull [name]` | list / download tested models into `./models` (resumable; uses `curl` or `wget`), with their vision file |
-| `pull <owner>/<repo>[:QUANT]` | any GGUF repository on Hugging Face; default `Q4_K_M`, else `Q8_0`. Also fetches the repo's `mmproj` (F16) as `mmproj-<model>-F16.gguf`. `--no-vision` skips it. Split (`-00001-of-…`) files are not supported |
+| `pull <owner>/<repo>[:QUANT]` | any GGUF repository on Hugging Face; default `Q4_K_M`, else `Q8_0`. Also fetches the repo's `mmproj` (F16) as `mmproj-<model>-F16.gguf`. `--no-vision` skips it. Models split into parts (`-00001-of-…`) are downloaded part by part |
 | `run -m model -p "text"` | complete a raw prompt (no chat template) and print speed |
 | `bench -m model` | llama-bench-style prefill/decode benchmark |
 | `tokenize -m model -p "text"` | print token ids (like `llama-tokenize`) |
@@ -672,3 +677,9 @@ the Qwen3.5-0.8B suites and a chat/server smoke test. Pushing a tag `v*` publish
    SSD and on what is already cached; the first answers are slower than later ones. Close other large programs.
 4. **Optional 2 MiB large pages:** grant your account "Lock pages in memory" (`secpol.msc`) and sign in again; weight
    memory then uses `MEM_LARGE_PAGES` automatically.
+5. **The PC stays usable while a model runs.** The program runs below normal priority, so whatever you are using is
+   served first and an idle PC loses no speed. It also leaves at least 2 GB (or 1/8 of RAM) free for Windows and your
+   apps. `--priority normal` (or `high`) on any command, or the `RI_PRIORITY` setting, changes the priority.
+6. **Full-quality (BF16) models answer faster with a draft.** Give a smaller file of the same model as the draft, for
+   example `--draft models\Nanbeige4.3-3B-Q4_K_M.packed` with the BF16 Nanbeige: the small one guesses a few words
+   ahead and the BF16 model checks them all at once (about +17% here; every word is still the BF16 model's choice).

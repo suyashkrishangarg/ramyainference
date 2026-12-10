@@ -265,8 +265,9 @@ MemorySnapshot MemoryGovernor::sample() {
         if (QueryMemoryResourceNotification(static_cast<HANDLE>(high_notify_), &val)) s.high_mem_signal = (val != FALSE);
     }
 
-    const uint64_t min_h = 1280ull * 1024 * 1024; // 1.25 GiB desktop headroom
-    const uint64_t ten_pct = s.total_phys / 10;
+    // Desktop headroom so the PC stays usable while a model runs: at least 2 GiB, 1/8 of RAM on bigger machines.
+    const uint64_t min_h = 2048ull * 1024 * 1024;
+    const uint64_t ten_pct = s.total_phys / 8;
     s.headroom_ram = headroom_override_ > 0 ? headroom_override_ : (std::max)(min_h, ten_pct);
     s.hysteresis = (std::max<uint64_t>)(256ull * 1024 * 1024, s.total_phys / 50);
 

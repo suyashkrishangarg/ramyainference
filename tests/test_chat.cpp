@@ -124,6 +124,23 @@ void test_traits_and_render() {
           "Inkling tool declaration");
     CHECK(pi.find("<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\",\"days\":2,\"metric\":true}}<|end_message|><|content_model_end_sampling|><|message_tool|>get_weather<|content_text|>sunny<|end_message|>") !=
               std::string::npos, "Inkling call and result (name found from tool_call_id)");
+    // Qwen4: effort system turn with the tools, <think></think> history, a "tool" turn, "<think>" opener.
+    const TemplateTraits q4 = detect_template_traits(ChatStyle::Qwen4, "");
+    CHECK(q4.think_by_default && q4.keep_thinking && q4.json_scalar_args && q4.xml_tool_calls, "Qwen4 traits");
+    const std::string p4 = render_chat(ChatStyle::Qwen4, msgs, Reasoning::Medium, weather_tools(), &q4);
+    CHECK(p4.starts_with("<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more "
+                         "functions to assist with the user query.\n\nYou are provided with function signatures within "
+                         "<tools></tools> XML tags:\n<tools>\n{"), "Qwen4 system turn");
+    CHECK(p4.find("}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n"
+                  "<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n"
+                  "<|im_start|>user\nWeather?<|im_end|>\n") != std::string::npos, "Qwen4 tool help and user turn");
+    CHECK(p4.ends_with("<|im_start|>assistant\n<think></think><tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n"
+                       "</parameter>\n<parameter=days>\n2\n</parameter>\n<parameter=metric>\ntrue\n</parameter>\n</function>\n"
+                       "</tool_call><|im_end|>\n<|im_start|>tool\nsunny\n<|im_end|>\n<|im_start|>assistant\n<think>"),
+          "Qwen4 call, tool turn and opener");
+    const std::string p4off = render_chat(ChatStyle::Qwen4, {msgs[0]}, Reasoning::Off, {}, &q4);
+    CHECK(p4off == "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nWeather?<|im_end|>\n"
+                   "<|im_start|>assistant\n<think></think>", "Qwen4 without thinking");
     std::printf("    PASS\n");
 }
 

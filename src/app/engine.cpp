@@ -119,7 +119,8 @@ public:
         set_file_info(o.model_path, tmpl);
         // Qwen3.5-family templates (Qwen3.5, Qwen3.6, Bonsai) prefill "<think>\n" when thinking is on; Qwen3
         // lets the model open it. The template source has the prefill as the literal '<think>\n'.
-        style_ = (tmpl.find("'<think>\\n'") != std::string::npos) ? ChatStyle::Qwen35 : ChatStyle::Qwen3;
+        style_ = (tmpl.find("'<think>\\n'") != std::string::npos || is_nanbeige_template(tmpl)) ? ChatStyle::Qwen35 : ChatStyle::Qwen3;
+        if (tmpl.find("'Reasoning effort is set to ' + effort") != std::string::npos) style_ = ChatStyle::Qwen4;
         traits_ = detect_template_traits(style_, tmpl);
         char buf[256];
         std::snprintf(buf, sizeof(buf), "%s (%s, context %u) loaded in %.1f s",
@@ -716,12 +717,13 @@ Result<std::unique_ptr<ChatEngine>> load_chat_engine(const EngineOptions& opt) {
         if (auto r = e->load(opt, h->arch, h->chat_template); !r) return r.error();
         return std::unique_ptr<ChatEngine>(std::move(e));
     }
-    if (h->arch == "qwen3" || h->arch == "qwen35" || h->arch == "qwen3moe" || h->arch == "qwen35moe") {
+    if (h->arch == "qwen3" || h->arch == "qwen35" || h->arch == "qwen3moe" || h->arch == "qwen35moe" || h->arch == "nanbeige" ||
+        h->arch == "qwen4exp") {
         auto e = std::make_unique<QwenEngine>();
         if (auto r = e->load(opt, h->arch, h->chat_template); !r) return r.error();
         return std::unique_ptr<ChatEngine>(std::move(e));
     }
-    return fail("Unsupported model architecture '" + h->arch + "' (supported: qwen3, qwen35, qwen3moe, qwen35moe, inkling2)");
+    return fail("Unsupported model architecture '" + h->arch + "' (supported: qwen3, qwen35, qwen3moe, qwen35moe, qwen4exp, nanbeige, inkling2)");
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -768,11 +770,28 @@ std::string assistant_opener(ChatStyle style, Reasoning reasoning) {
         // Without thinking, open the visible-text channel directly (as Strata does); with thinking the model
         // opens its own turn with <|message_model|><|content_thinking|>.
         return reasoning == Reasoning::Off ? "<|message_model|><|content_text|>" : "";
+    case ChatStyle::Qwen4:
+        return reasoning == Reasoning::Off ? "<|im_start|>assistant\n<think></think>" : "<|im_start|>assistant\n<think>";
     }
     return {};
 }
 
+// Qwen4's efforts are off / low / high (its default) / xhigh.
+const char* qwen4_effort(Reasoning r) {
+    switch (r) {
+    case Reasoning::Off: return "off";
+    case Reasoning::Low: return "low";
+    case Reasoning::Medium: return "high";
+    case Reasoning::High: return "xhigh";
+    }
+    return "high";
+}
+
 } // namespace
+
+bool is_nanbeige_template(const std::string& tmpl) {
+    return tmpl.find("\xE5\x8D\x97\xE5\x8C\x97\xE9\x98\x81") != std::string::npos; // the model's name, in its default system prompt
+}
 
 TemplateTraits detect_template_traits(ChatStyle style, const std::string& tmpl) {
     auto has = [&](const char* s) { return tmpl.find(s) != std::string::npos; };
@@ -784,12 +803,28 @@ TemplateTraits detect_template_traits(ChatStyle style, const std::string& tmpl) 
     } else if (style == ChatStyle::Qwen3) {
         t.think_by_default = true;
         t.xml_tool_calls = has("<function=");
+    } else if (style == ChatStyle::Qwen4) {
+        t.think_by_default = true; // effort "high" unless told otherwise
+        t.xml_tool_calls = true;
     }
     t.keep_thinking = has("preserve_thinking is undefined or preserve_thinking is true");
     t.effort_instructions = has("Reasoning effort is set to xhigh");
     t.json_scalar_args = has("args_value | string if args_value is string else args_value | tojson");
     t.merge_system = has("merged_system");
+    if (style == ChatStyle::Qwen4) {
+        t.keep_thinking = true;    // preserve_thinking defaults to true
+        t.json_scalar_args = true; // arg_value if string else arg_value | tojson
+    }
+    if (is_nanbeige_template(tmpl)) {
+        t.nanbeige = true;
+        t.keep_thinking = true;    // earlier thinking is kept unless the request sets preserve_thinking=false
+        t.json_scalar_args = true; // args_value | string if string else args_value | tojson
+    }
     return t;
+}
+
+std::string qwen4_effort_system(Reasoning reasoning) {
+    return std::string("<|im_start|>system\nReasoning effort is set to ") + qwen4_effort(reasoning) + ".<|im_end|>\n";
 }
 
 std::string render_system(ChatStyle style, const std::string& system_text) {
@@ -866,6 +901,10 @@ const char* const kQwen3ToolHelp =
     "<tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n"
     "</tool_call><|im_end|>\n";
 
+// Nanbeige4.3's default system prompts, verbatim from its chat template: without tools, and with tools.
+const char* const kNanbeigeSystem = "\xE4\xBD\xA0\xE6\x98\xAF\xE5\x8D\x97\xE5\x8C\x97\xE9\x98\x81\xEF\xBC\x8C\xE4\xB8\x80\xE6\xAC\xBE\xE7\x94\xB1" "BOSS\xE7\x9B\xB4\xE8\x81\x98\xE8\x87\xAA\xE4\xB8\xBB\xE7\xA0\x94\xE5\x8F\x91\xE5\xB9\xB6\xE8\xAE\xAD\xE7\xBB\x83\xE7\x9A\x84\xE4\xB8\x93\xE4\xB8\x9A\xE5\xA4\xA7\xE8\xAF\xAD\xE8\xA8\x80\xE6\xA8\xA1\xE5\x9E\x8B\xE3\x80\x82";
+const char* const kNanbeigeToolSystem = "\xE4\xBD\xA0\xE6\x98\xAF\xE4\xB8\x80\xE4\xBD\x8D\xE5\xB7\xA5\xE5\x85\xB7\xE5\x87\xBD\xE6\x95\xB0\xE8\xB0\x83\xE7\x94\xA8\xE4\xB8\x93\xE5\xAE\xB6\xEF\xBC\x8C\xE4\xBD\xA0\xE4\xBC\x9A\xE5\xBE\x97\xE5\x88\xB0\xE4\xB8\x80\xE4\xB8\xAA\xE9\x97\xAE\xE9\xA2\x98\xE5\x92\x8C\xE4\xB8\x80\xE7\xBB\x84\xE5\x8F\xAF\xE8\x83\xBD\xE7\x9A\x84\xE5\xB7\xA5\xE5\x85\xB7\xE5\x87\xBD\xE6\x95\xB0\xE3\x80\x82\xE6\xA0\xB9\xE6\x8D\xAE\xE9\x97\xAE\xE9\xA2\x98\xEF\xBC\x8C\xE4\xBD\xA0\xE9\x9C\x80\xE8\xA6\x81\xE8\xBF\x9B\xE8\xA1\x8C\xE4\xB8\x80\xE4\xB8\xAA\xE6\x88\x96\xE5\xA4\x9A\xE4\xB8\xAA\xE5\x87\xBD\xE6\x95\xB0/\xE5\xB7\xA5\xE5\x85\xB7\xE8\xB0\x83\xE7\x94\xA8\xE4\xBB\xA5\xE5\xAE\x9E\xE7\x8E\xB0\xE7\x9B\xAE\xE7\x9A\x84\xEF\xBC\x8C\xE8\xAF\xB7\xE5\xB0\xBD\xE9\x87\x8F\xE5\xB0\x9D\xE8\xAF\x95\xE6\x8E\xA2\xE7\xB4\xA2\xE9\x80\x9A\xE8\xBF\x87\xE5\xB7\xA5\xE5\x85\xB7\xE8\xA7\xA3\xE5\x86\xB3\xE9\x97\xAE\xE9\xA2\x98\xE3\x80\x82\n\xE5\xA6\x82\xE6\x9E\x9C\xE6\xB2\xA1\xE6\x9C\x89\xE4\xB8\x80\xE4\xB8\xAA\xE5\x87\xBD\xE6\x95\xB0\xE5\x8F\xAF\xE4\xBB\xA5\xE4\xBD\xBF\xE7\x94\xA8\xEF\xBC\x8C\xE8\xAF\xB7\xE7\x9B\xB4\xE6\x8E\xA5\xE4\xBD\xBF\xE7\x94\xA8\xE8\x87\xAA\xE7\x84\xB6\xE8\xAF\xAD\xE8\xA8\x80\xE5\x9B\x9E\xE5\xA4\x8D\xE7\x94\xA8\xE6\x88\xB7\xE3\x80\x82\n\xE5\xA6\x82\xE6\x9E\x9C\xE7\xBB\x99\xE5\xAE\x9A\xE7\x9A\x84\xE9\x97\xAE\xE9\xA2\x98\xE7\xBC\xBA\xE5\xB0\x91\xE5\x87\xBD\xE6\x95\xB0\xE6\x89\x80\xE9\x9C\x80\xE7\x9A\x84\xE5\x8F\x82\xE6\x95\xB0\xEF\xBC\x8C\xE8\xAF\xB7\xE4\xBD\xBF\xE7\x94\xA8\xE8\x87\xAA\xE7\x84\xB6\xE8\xAF\xAD\xE8\xA8\x80\xE8\xBF\x9B\xE8\xA1\x8C\xE6\x8F\x90\xE9\x97\xAE\xEF\xBC\x8C\xE5\x90\x91\xE7\x94\xA8\xE6\x88\xB7\xE8\xAF\xA2\xE9\x97\xAE\xE5\xBF\x85\xE8\xA6\x81\xE4\xBF\xA1\xE6\x81\xAF\xE3\x80\x82\n\xE5\xA6\x82\xE6\x9E\x9C\xE8\xB0\x83\xE7\x94\xA8\xE7\xBB\x93\xE6\x9E\x9C\xE5\xB7\xB2\xE7\xBB\x8F\xE8\xB6\xB3\xE5\xA4\x9F\xE5\x9B\x9E\xE7\xAD\x94\xE7\x94\xA8\xE6\x88\xB7\xE9\x97\xAE\xE9\xA2\x98\xEF\xBC\x8C\xE8\xAF\xB7\xE5\xAF\xB9\xE5\x8E\x86\xE5\x8F\xB2\xE7\xBB\x93\xE6\x9E\x9C\xE8\xBF\x9B\xE8\xA1\x8C\xE6\x80\xBB\xE7\xBB\x93\xEF\xBC\x8C\xE4\xBD\xBF\xE7\x94\xA8\xE8\x87\xAA\xE7\x84\xB6\xE8\xAF\xAD\xE8\xA8\x80\xE5\x9B\x9E\xE5\xA4\x8D\xE7\x94\xA8\xE6\x88\xB7\xE3\x80\x82";
+
 bool is_system(const ChatMessage& m, const TemplateTraits& tr) {
     return m.role == "system" || (tr.merge_system && m.role == "developer");
 }
@@ -880,7 +919,7 @@ std::string render_chatml(ChatStyle style, const std::vector<ChatMessage>& msgs,
     std::string sys_text;
     if (!msgs.empty() && is_system(msgs[0], tr)) {
         start = 1;
-        sys_text = q35 ? trim_ws(msgs[0].content) : msgs[0].content;
+        sys_text = (q35 && !tr.nanbeige) ? trim_ws(msgs[0].content) : msgs[0].content;
         if (tr.merge_system && msgs.size() > 1 && is_system(msgs[1], tr)) {
             sys_text += "\n" + trim_ws(msgs[1].content);
             start = 2;
@@ -896,7 +935,17 @@ std::string render_chatml(ChatStyle style, const std::vector<ChatMessage>& msgs,
             instr = "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion "
                     "without unnecessary elaboration.";
     }
-    if (!tools.empty()) {
+    if (!tools.empty() && tr.nanbeige) {
+        p += "<|im_start|>system\n";
+        p += start ? sys_text + "\n\n" : std::string(kNanbeigeToolSystem);
+        p += "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided "
+             "with function signatures within <tools></tools> XML tags:\n<tools>";
+        for (const JsonValue& t : tools) p += "\n" + py_json(t);
+        p += "\n</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n"
+             "<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n"
+             "<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n"
+             "</parameter>\n</function>\n</tool_call><|im_end|>\n";
+    } else if (!tools.empty()) {
         p += "<|im_start|>system\n";
         if (xml) {
             if (!instr.empty()) p += instr + "\n\n";
@@ -921,6 +970,8 @@ std::string render_chatml(ChatStyle style, const std::vector<ChatMessage>& msgs,
         }
     } else if (!instr.empty()) {
         p += "<|im_start|>system\n" + instr + "<|im_end|>\n";
+    } else if (tr.nanbeige) {
+        p += std::string("<|im_start|>system\n") + kNanbeigeSystem + "<|im_end|>\n";
     }
     // The last real user message (tool results are sent as user turns): assistant turns after it keep their
     // thinking, as the templates do for multi-step tool use.
@@ -972,6 +1023,52 @@ std::string render_chatml(ChatStyle style, const std::vector<ChatMessage>& msgs,
         }
     }
     return p + assistant_opener(style, reasoning);
+}
+
+// Qwen4's template: a system turn with the reasoning effort (and the tools), then every message as its own turn
+// (system messages too), assistant turns as <think>reasoning</think>content (thinking kept by default), tool results
+// in a "tool" turn.
+std::string render_qwen4(const std::vector<ChatMessage>& msgs, Reasoning reasoning, const std::vector<JsonValue>& tools,
+                         const TemplateTraits& tr) {
+    std::string p = std::string("<|im_start|>system\nReasoning effort is set to ") + qwen4_effort(reasoning) + ".";
+    if (!tools.empty()) {
+        p += "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with "
+             "function signatures within <tools></tools> XML tags:\n<tools>\n";
+        for (const JsonValue& t : tools) {
+            const JsonValue* ty = t.get("type");
+            if (ty && ty->as_string() && *ty->as_string() == "function" && t.get("function")) {
+                p += py_json(t);
+            } else {
+                JsonObject o;
+                o["type"] = JsonValue{std::string("function")};
+                o["function"] = t.get("function") ? *t.get("function") : t;
+                p += py_json(JsonValue{o});
+            }
+            p += "\n";
+        }
+        p += "</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n"
+             "<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>";
+    }
+    p += "<|im_end|>\n";
+    for (const ChatMessage& m : msgs) {
+        const std::string role = m.role == "developer" ? "system" : m.role;
+        if (role == "assistant") {
+            p += "<|im_start|>assistant\n<think>" + (tr.keep_thinking ? trim_ws(m.reasoning) : std::string()) + "</think>" +
+                 trim_ws(m.content);
+            for (const ToolCall& tc : m.tool_calls) {
+                p += "<tool_call>\n<function=" + tc.name + ">\n";
+                for (const auto& [key, v] : args_object(tc.arguments))
+                    p += "<parameter=" + key + ">\n" + (v.as_string() ? *v.as_string() : py_json(v)) + "\n</parameter>\n";
+                p += "</function>\n</tool_call>";
+            }
+            p += "<|im_end|>\n";
+        } else if (role == "tool") {
+            p += "<|im_start|>tool\n" + m.content + "\n<|im_end|>\n";
+        } else {
+            p += "<|im_start|>" + (role == "system" ? role : std::string("user")) + "\n" + m.content + "<|im_end|>\n";
+        }
+    }
+    return p + assistant_opener(ChatStyle::Qwen4, reasoning);
 }
 
 std::string render_inkling(const std::vector<ChatMessage>& msgs, Reasoning reasoning, const std::vector<JsonValue>& tools) {
@@ -1033,6 +1130,7 @@ std::string render_chat(ChatStyle style, const std::vector<ChatMessage>& msgs, R
                         const std::vector<JsonValue>& tools, const TemplateTraits* traits) {
     if (style == ChatStyle::Inkling) return render_inkling(msgs, reasoning, tools);
     const TemplateTraits def = detect_template_traits(style, {});
+    if (style == ChatStyle::Qwen4) return render_qwen4(msgs, reasoning, tools, traits ? *traits : def);
     return render_chatml(style, msgs, reasoning, tools, traits ? *traits : def);
 }
 
@@ -1102,7 +1200,7 @@ Result<ToolCall> parse_tool_call(ChatStyle style, const std::string& name_hint, 
 
 ReplyParser::ReplyParser(ChatStyle style, Reasoning reasoning) : style_(style) {
     // Qwen3.5 with thinking: the prompt already opened <think>.
-    thinking_ = (style == ChatStyle::Qwen35 && reasoning != Reasoning::Off);
+    thinking_ = ((style == ChatStyle::Qwen35 || style == ChatStyle::Qwen4) && reasoning != Reasoning::Off);
 }
 
 std::string ReplyParser::take_complete_utf8(std::string& buf) {

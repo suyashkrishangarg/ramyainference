@@ -46,6 +46,8 @@ void hadamard_inverse_ref(const float* in, float* out, size_t n, size_t block_si
 
 void rmsnorm_f32_ref(const float* x, const float* w, float* y, size_t n, float eps, bool zero_centered = false);
 void rope_neox_f32_ref(float* qk, size_t n_heads, size_t head_dim, size_t rotary_dim, uint32_t pos, float freq_base);
+// Llama-style ("normal") RoPE: rotates adjacent pairs (2i, 2i + 1) instead of NeoX's (i, i + rotary_dim / 2).
+void rope_norm_f32_ref(float* qk, size_t n_heads, size_t head_dim, size_t rotary_dim, uint32_t pos, float freq_base);
 void swiglu_f32_ref(const float* gate, const float* up, float* out, size_t n);
 
 // Fixed 256-token chunk GQA attention decode (BF16 KV cache, layer-kv-head-major: [n_kv, max_seq, head_dim])

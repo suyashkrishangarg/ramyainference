@@ -39,6 +39,10 @@ Decode on MoE models larger than RAM depends on expert reads from the SSD and va
 | **Ternary-Bonsai-2.5-27B** | `qwen35` / `PQ2_0` | `pp64` / gen (MTP) | **23.44** / **8.45 t/s** | 10.45 / 3.82 `tg32` (PrismML) | **2.2× / 2.2×** |
 | **Ternary-Bonsai-2.5-27B** | `qwen35` / `PTQ1_0` | `pp64` / `tg32` | **17.54** / **5.09 t/s** | 2.32 / 1.68 (PrismML) | **7.6× / 3.0×** |
 | **Qwen3-8B** | `qwen3` / Q4_K_M | `pp512` / `tg128` | **37.10** (`42.68`) / **8.27 t/s** | 27.53 / 7.54 t/s | **+35% / +10%** |
+| **Nanbeige4.3-3B** (2 loops, full quality) | `nanbeige` / BF16 | `pp512` / `tg64` | **20.13** / **3.44 t/s** | 9.56 / 3.35 t/s | **2.1× / +3%** (2026-12-10, llama.cpp built from source the same day; generation is memory bound) |
+| **Nanbeige4.3-3B** | `nanbeige` / Q4_K_M | `pp512` / `tg64` | **39.95** / **9.11 t/s** | 26.55 / 8.64 t/s | **+50% / +5%** |
+| **Qwen4-35B-A3B** (MoE > RAM, 35 GB on 16 GB) | `qwen4exp` / UD-Q4_K_M | 4,671-token prompt + 12 tokens, whole request (QSA sparse attention active) | **133 s** | 549 s (prefill 9.9 t/s) | **4.1×** (2026-12-10; same answer, max logprob gap 0.07) |
+| **Qwen4-35B-A3B** (MoE > RAM) | `qwen4exp` / UD-Q4_K_M | decode | **~2.0 t/s** | 0.09 t/s cold / ~0.95 t/s warm | **2–20×** (I/O bound, varies with cache state) |
 | **Qwen3.5-4B** | `qwen35` / Q4_K_M | `pp512` / `tg128` | **84.24** / **14.13 t/s** | 56.18 / 12.04 t/s | **+50% / +17%** |
 | **Qwen3.5-0.8B** | `qwen35` / Q4_K_M | `pp512` / `tg128` | **514.87** / **67.47 t/s** | 350.06 / 57.45 t/s | **+47% / +17%** |
 | **Qwen3.5-0.8B** | `qwen35` / `Q8_0` | `pp512` / `tg128` | **394.09** / **51.70 t/s** | 238.80 / 41.69 t/s | **+65% / +24%** |
@@ -103,7 +107,7 @@ Decode on MoE models larger than RAM depends on expert reads from the SSD and va
 - **`src/win32_io/`** — Windows 11 `IoRing` async unbuffered P0–P3 priority I/O engine with automatic overlapped Win32 fallback.
 - **`src/memory_gov/`** — Live Win32 + DXGI VRAM/RAM budget governor (`H_ram`, `B_ram`, `STEADY`/`TIGHT`/`SHED`/`EMERGENCY` arenas, optional `MEM_LARGE_PAGES`, offerable cache memory).
 - **`src/speculative/`** — Lossless O(1) bigram `SuffixDecoder` + MTP NextN speculative drafting with batched verification.
-- **`src/models/`** — Dedicated `Qwen3` (`qwen3`), general `Qwen35` (`qwen35`, `qwen3`, `qwen3moe`, `qwen35moe` incl. `Qwen3.6-35B-A3B` & `Ternary-Bonsai-2.5-27B`), and `Inkling2` (`inkling2`, `inkling2_loop`) inference engines.
+- **`src/models/`** — Dedicated `Qwen3` (`qwen3`), general `Qwen35` (`qwen35`, `qwen3`, `qwen3moe`, `qwen35moe` incl. `Qwen3.6-35B-A3B` & `Ternary-Bonsai-2.5-27B`; `qwen4exp` = Qwen4-35B-A3B with hyper-connections, PLE n-gram memory and QSA sparse attention), and `Inkling2` (`inkling2`, `inkling2_loop`) inference engines. `Qwen35` also runs `nanbeige` (Nanbeige4.3: weight-shared loops, Llama-style RoPE, SentencePiece tokenizer, BF16 weights).
 
 ---
 

@@ -15,6 +15,7 @@ struct Q8ActBatch {
     size_t n_tokens = 0;
     size_t k = 0;
     size_t n_kb = 0;
+    const float* f32 = nullptr; // the f32 source rows (no Hadamard), for BF16 weights; valid until the source changes
     std::vector<int8_t>  qs;       // [n_tokens, k], 32-byte contiguous blocks
     std::vector<float>   dx;       // [n_tokens, n_kb]
     std::vector<int32_t> xsum128;  // [n_tokens, n_kb]

@@ -2,7 +2,11 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
+#include <map>
+#include <queue>
 
 namespace winfer {
 
@@ -199,6 +203,29 @@ Result<void> Tokenizer::load_from_gguf(const GGUFFile& gf) {
         if (auto b = ab->as_bool()) add_bos_token_ = *b;
     }
 
+    spm_ = (gf.get_str("tokenizer.ggml.model").value_or("") == "llama");
+    scores_.clear();
+    if (spm_) {
+        bos_id_ = 1;
+        eos_id_ = 2;
+        pad_id_ = -1;
+        scores_.assign(V, 0.0f);
+        if (const GGUFValue* sc = gf.find_kv("tokenizer.ggml.scores"); sc && sc->type == GGUFValType::ARRAY) {
+            for (size_t i = 0; i < V && i < sc->arr.size(); ++i) scores_[i] = static_cast<float>(sc->arr[i].as_f64().value_or(0.0));
+        }
+        spm_add_space_prefix_ = true;
+        if (const GGUFValue* sp = gf.find_kv("tokenizer.ggml.add_space_prefix")) {
+            if (auto b = sp->as_bool()) spm_add_space_prefix_ = *b;
+        }
+        spm_prepend_first_ = (gf.get_str("tokenizer.ggml.metaspace.prepend_scheme").value_or("") == "first");
+        for (int b = 0; b < 256; ++b) {
+            char buf[8];
+            std::snprintf(buf, sizeof(buf), "<0x%02X>", b);
+            auto it = token_to_id_.find(buf);
+            if (it == token_to_id_.end()) it = token_to_id_.find(std::string(1, static_cast<char>(b)));
+            spm_byte_ids_[b] = (it != token_to_id_.end()) ? it->second : -1;
+        }
+    }
     if (auto v = gf.get_u64("tokenizer.ggml.eos_token_id")) eos_id_ = static_cast<int32_t>(*v);
     if (auto v = gf.get_u64("tokenizer.ggml.bos_token_id")) bos_id_ = static_cast<int32_t>(*v);
     if (auto v = gf.get_u64("tokenizer.ggml.padding_token_id")) pad_id_ = static_cast<int32_t>(*v);
@@ -429,8 +456,115 @@ void Tokenizer::bpe_encode_chunk(std::string_view piece, std::vector<int32_t>& o
     }
 }
 
+namespace {
+constexpr std::string_view kSpmSpace = "\xE2\x96\x81"; // U+2581, SentencePiece's escaped space
+} // namespace
+
+// llama.cpp llm_tokenizer_spm_session: split into UTF-8 chars, repeatedly merge the adjacent pair whose joined
+// text is a token with the highest score (leftmost on ties), then re-split pieces that are not tokens through
+// the recorded merges, falling back to <0xXX> byte tokens.
+void Tokenizer::spm_encode_fragment(std::string_view text, std::vector<int32_t>& out) const {
+    struct Sym { int prev, next; size_t off, n; };
+    struct Bigram { int left, right; float score; size_t size; };
+    struct Cmp {
+        bool operator()(const Bigram& l, const Bigram& r) const {
+            return (l.score < r.score) || (l.score == r.score && l.left > r.left);
+        }
+    };
+    std::vector<Sym> syms;
+    syms.reserve(text.size());
+    for (size_t offs = 0; offs < text.size();) {
+        const uint8_t b = static_cast<uint8_t>(text[offs]);
+        const size_t len = (b < 0x80) ? 1 : ((b >> 5) == 0x6) ? 2 : ((b >> 4) == 0xE) ? 3 : ((b >> 3) == 0x1E) ? 4 : 1;
+        const size_t n = (std::min)(len, text.size() - offs);
+        const int idx = static_cast<int>(syms.size());
+        syms.push_back(Sym{idx - 1, (offs + n == text.size()) ? -1 : idx + 1, offs, n});
+        offs += n;
+    }
+    std::priority_queue<Bigram, std::vector<Bigram>, Cmp> work;
+    std::map<std::string, std::pair<int, int>, std::less<>> rev_merge;
+    auto try_add = [&](int left, int right) {
+        if (left < 0 || right < 0) return;
+        const std::string t(text.substr(syms[left].off, syms[left].n + syms[right].n));
+        auto it = token_to_id_.find(t);
+        if (it == token_to_id_.end() || static_cast<size_t>(it->second) >= scores_.size()) return;
+        work.push(Bigram{left, right, scores_[it->second], t.size()});
+        rev_merge[t] = {left, right};
+    };
+    for (int i = 1; i < static_cast<int>(syms.size()); ++i) try_add(i - 1, i);
+    while (!work.empty()) {
+        const Bigram bg = work.top();
+        work.pop();
+        Sym& l = syms[bg.left];
+        Sym& r = syms[bg.right];
+        if (l.n == 0 || r.n == 0 || l.n + r.n != bg.size) continue;
+        l.n += r.n;
+        r.n = 0;
+        l.next = r.next;
+        if (r.next >= 0) syms[r.next].prev = bg.left;
+        try_add(l.prev, bg.left);
+        try_add(bg.left, l.next);
+    }
+    if (syms.empty()) return;
+    for (int i = 0; i != -1; i = syms[i].next) {
+        std::vector<const Sym*> todo{&syms[i]};
+        while (!todo.empty()) {
+            const Sym& cur = *todo.back();
+            todo.pop_back();
+            const std::string_view t = text.substr(cur.off, cur.n);
+            if (auto it = token_to_id_.find(std::string(t)); it != token_to_id_.end()) {
+                out.push_back(it->second);
+                continue;
+            }
+            auto p = rev_merge.find(t);
+            if (p == rev_merge.end()) {
+                for (unsigned char b : t) if (spm_byte_ids_[b] >= 0) out.push_back(spm_byte_ids_[b]);
+                continue;
+            }
+            todo.push_back(&syms[p->second.second]);
+            todo.push_back(&syms[p->second.first]);
+        }
+    }
+}
+
 std::vector<int32_t> Tokenizer::encode(std::string_view text, bool parse_special) const {
     std::vector<int32_t> ids;
+    if (spm_) {
+        // Fragments as llama.cpp: raw text is space-escaped; a space is prepended to the first fragment (and, unless
+        // the prepend scheme is "first", to each fragment that follows a special token).
+        bool prepend = spm_add_space_prefix_;
+        auto raw = [&](std::string_view frag) {
+            std::string t;
+            t.reserve(frag.size() * 3 + 3);
+            for (char c : frag) {
+                if (c == ' ') t.append(kSpmSpace);
+                else t.push_back(c);
+            }
+            if (prepend && (!spm_prepend_first_ || t.rfind(kSpmSpace, 0) != 0)) t.insert(0, kSpmSpace);
+            spm_encode_fragment(t, ids);
+            prepend = false;
+        };
+        size_t pos = 0;
+        while (pos < text.size()) {
+            size_t next_sp = text.size();
+            const std::pair<std::string, int32_t>* matched = nullptr;
+            if (parse_special) {
+                for (const auto& sp : special_tokens_) {
+                    size_t f = text.find(sp.first, pos);
+                    if (f != std::string::npos && (f < next_sp || (f == next_sp && matched && sp.first.size() > matched->first.size()))) {
+                        next_sp = f;
+                        matched = &sp;
+                    }
+                }
+            }
+            if (next_sp > pos) raw(text.substr(pos, next_sp - pos));
+            if (!matched) break;
+            ids.push_back(matched->second);
+            prepend = spm_add_space_prefix_ && !spm_prepend_first_;
+            pos = next_sp + matched->first.size();
+        }
+        return ids;
+    }
     size_t pos = 0;
     while (pos < text.size()) {
         if (parse_special) {
@@ -471,6 +605,18 @@ std::string Tokenizer::decode_token(int32_t id) const {
         return id_to_token_[id];
     }
     const std::string& tok = id_to_token_[id];
+    if (spm_) {
+        if (token_types_[id] == 6 && tok.size() == 6 && tok.rfind("<0x", 0) == 0) { // byte token <0xXX>
+            return std::string(1, static_cast<char>(std::strtoul(tok.substr(3, 2).c_str(), nullptr, 16)));
+        }
+        std::string s;
+        s.reserve(tok.size());
+        for (size_t i = 0; i < tok.size();) {
+            if (tok.compare(i, kSpmSpace.size(), kSpmSpace) == 0) { s.push_back(' '); i += kSpmSpace.size(); }
+            else s.push_back(tok[i++]);
+        }
+        return s;
+    }
     std::string bytes;
     bytes.reserve(tok.size());
     size_t pos = 0;

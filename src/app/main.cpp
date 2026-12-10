@@ -20,11 +20,16 @@
 #include "gpu_vk/vk_backend.hpp"
 
 #include "platform/os.hpp"
+#ifdef _WIN32
+#include <shellapi.h>
+#endif
 #include <immintrin.h>
 #include <xbyak.h>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -142,10 +147,10 @@ int cmd_inspect(const std::wstring& path) {
     auto arch = gf->get_str("general.architecture").value_or("unknown");
     auto name = gf->get_str("general.name").value_or("unknown");
     std::printf("GGUF v%u   : arch=%s | name=%s | tensors=%llu | kv=%llu | data_off=%llu | size=%llu\n",
-                gf->version, arch.c_str(), name.c_str(), gf->tensor_count, gf->kv_count,
-                gf->data_offset, gf->file_bytes);
+                gf->version, arch.c_str(), name.c_str(), (unsigned long long)gf->tensor_count, (unsigned long long)gf->kv_count,
+                (unsigned long long)gf->data_offset, (unsigned long long)gf->file_bytes);
     if (auto bs = gf->get_u64("prism.hadamard.block_size")) {
-        std::printf("Hadamard  : block_size=%llu\n", *bs);
+        std::printf("Hadamard  : block_size=%llu\n", (unsigned long long)*bs);
     }
     return 0;
 }
@@ -167,9 +172,7 @@ int cmd_pack(int argc, char** argv) {
     if (pos.size() >= 2) {
         dst = utf8_to_wide(pos[1]);
     } else {
-        std::filesystem::path p(src);
-        p.replace_extension(L".packed");
-        dst = p.wstring();
+        dst = default_packed_path(src);
     }
     auto r = inplace ? pack_gguf_inplace(src, dst) : pack_gguf_sidecar(src, dst);
     if (!r) {
@@ -178,7 +181,7 @@ int cmd_pack(int argc, char** argv) {
     }
     std::printf("Packed OK : %s -> %s\n", wide_to_utf8(src).c_str(), wide_to_utf8(dst).c_str());
     std::printf("Stats     : src=%llu B | packed=%llu B | written=%llu B | groups=%u | tensors=%u | sha256=%s\n",
-                r->src_bytes, r->packed_bytes, r->bytes_written, r->n_groups, r->n_tensors,
+                (unsigned long long)r->src_bytes, (unsigned long long)r->packed_bytes, (unsigned long long)r->bytes_written, r->n_groups, r->n_tensors,
                 sha256_hex(r->source_sha256).c_str());
     return 0;
 }
@@ -274,7 +277,7 @@ bool is_inkling2_arch(const std::string& arch) {
 // qwen35 always runs on Qwen35Model. Dense qwen3 uses the Q8_0-specialised Qwen3Model unless its
 // weights are another format (e.g. Q4_K_M) or --generic is given, then the general Qwen35Model.
 bool use_generic_engine(const std::wstring& path, const std::string& arch, bool force_generic) {
-    if (arch == "qwen35" || arch == "qwen3moe" || arch == "qwen35moe") return true;
+    if (arch == "qwen35" || arch == "qwen3moe" || arch == "qwen35moe" || arch == "nanbeige" || arch == "qwen4exp") return true;
     if (arch != "qwen3") return false;
     if (force_generic) return true;
     uint32_t t = static_cast<uint32_t>(GGMLType::Q8_0);
@@ -1415,6 +1418,46 @@ void print_usage() {
 }
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
+    // The C runtime hands argv over in the ANSI code page, which turns non-ASCII prompts and paths into '?'.
+    // Re-read the command line as UTF-16 and convert to UTF-8 (what every other part of the program expects).
+    static std::vector<std::string> u8_args;
+    static std::vector<char*> u8_argv;
+    {
+        int wargc = 0;
+        if (LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc)) {
+            u8_args.resize(static_cast<size_t>(wargc));
+            for (int i = 0; i < wargc; ++i) {
+                const int n = WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, nullptr, 0, nullptr, nullptr);
+                std::string a(n > 0 ? static_cast<size_t>(n - 1) : 0, '\0');
+                if (n > 1) WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, a.data(), n, nullptr, nullptr);
+                u8_args[static_cast<size_t>(i)] = std::move(a);
+            }
+            LocalFree(wargv);
+            for (auto& a : u8_args) u8_argv.push_back(a.data());
+            u8_argv.push_back(nullptr);
+            argc = wargc;
+            argv = u8_argv.data();
+        }
+    }
+    // Stay out of the way of the person using the PC: run below normal priority unless asked otherwise
+    // (--priority low|normal|high anywhere on the command line, or RI_PRIORITY). An idle PC loses no speed;
+    // a busy one gets its foreground apps served first.
+    {
+        std::string pr = "low";
+        if (const char* ev = std::getenv("RI_PRIORITY")) pr = ev;
+        int out = 1;
+        for (int i = 1; i < argc; ++i) {
+            if (std::strcmp(argv[i], "--priority") == 0 && i + 1 < argc) { pr = argv[++i]; continue; }
+            argv[out++] = argv[i];
+        }
+        argv[out] = nullptr;
+        argc = out;
+        const DWORD cls = (pr == "high") ? ABOVE_NORMAL_PRIORITY_CLASS
+                        : (pr == "normal") ? NORMAL_PRIORITY_CLASS : BELOW_NORMAL_PRIORITY_CLASS;
+        SetPriorityClass(GetCurrentProcess(), cls);
+    }
+#endif
     if (argc < 2) {
         if (launched_from_explorer()) {
             // Double-clicked: go straight to a chat (offering to download a model first if there is none).

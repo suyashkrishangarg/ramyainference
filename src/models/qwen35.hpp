@@ -52,6 +52,11 @@ struct Qwen35Config {
     float    rms_eps = 1e-6f;
     bool     tied_embeddings = false;
     bool     has_mtp = false;
+    // Nanbeige-style weight-shared depth: the n_layer blocks run n_loops times (each pass with its own KV),
+    // with output_norm applied between passes unless skip_loop_final_norm.
+    uint32_t n_loops = 1;
+    bool     skip_loop_final_norm = false;
+    bool     rope_norm = false; // Llama-style adjacent-pair RoPE (NeoX halves otherwise)
 
     // Gated DeltaNet parameters
     uint32_t ssm_conv_kernel = 4;
@@ -76,6 +81,24 @@ struct Qwen35Config {
     uint32_t n_ff_exp = 0;
     uint32_t n_ff_shexp = 0;
     float    expert_weights_scale = 0.0f;
+
+    // Qwen4 (qwen4exp): hyper-connections keep hc parallel residual streams (0 = plain residual); each block's
+    // input is a learned mix of the streams (replacing the RMSNorm) and its output is added back to every stream
+    // with its own weight. The final mix replaces output_norm.
+    uint32_t hc = 0;
+    uint32_t hc_low_rank = 0;
+    bool     gdn_sigmoid_gate = false; // DeltaNet output gate: sigmoid(z) instead of silu(z)
+    // PLE n-gram hash embeddings (one layer): every token gathers ple_n_heads rows of a large shared table,
+    // selected by hashes of the last 2..ngram tokens, and feeds them into the residual through a gated conv.
+    int32_t  ple_layer = -1;
+    uint32_t ple_ngram = 0, ple_heads_per_ngram = 0, ple_n_heads = 0, ple_conv_kernel = 0, ple_dim = 0;
+    int32_t  ple_eos = -1;
+    uint64_t ple_mult[8]{};
+    uint64_t ple_head_off[32]{};
+    uint64_t ple_head_vocab[32]{};
+    // Qwen4 QSA: past top_k positions each full-attention layer attends only to the top_k / idx_kpool blocks of
+    // idx_kpool positions a small indexer scores highest, plus the token's own unfinished block (0 = dense).
+    uint32_t idx_kpool = 0, idx_n_head = 0, idx_head_dim = 0, idx_top_k = 0;
 };
 
 struct Qwen35RunConfig {
@@ -168,6 +191,17 @@ struct Qwen35LayerWeights {
     Qwen35TensorRef ffn_gate_shexp;     // [n_embd, n_ff_shexp]
     Qwen35TensorRef ffn_up_shexp;
     Qwen35TensorRef ffn_down_shexp;
+
+    // Qwen4: merged projections (attn_qkv holds qkv then z rows; ssm_beta holds beta then alpha rows)
+    bool qkvz_merged = false;
+    bool ba_merged = false;
+    // Hyper-connection mixers (attention and FFN): grouped norm [hc*E], down+inject [hc*E -> low_rank+hc], up [low_rank -> hc*E]
+    Qwen35TensorRef hc_attn_norm, hc_attn_down_inject, hc_attn_up;
+    Qwen35TensorRef hc_ffn_norm, hc_ffn_down_inject, hc_ffn_up;
+    // PLE (one layer)
+    Qwen35TensorRef ple_key, ple_value, ple_conv1d, ple_norm_key, ple_norm_query, ple_norm_conv;
+    // QSA indexer (full-attention layers)
+    Qwen35TensorRef idx_q, idx_k, idx_q_norm, idx_k_norm;
 };
 
 struct Qwen35GenStats {
@@ -304,7 +338,7 @@ public:
     void prepare_sampling(SamplerParams& sp) const;
     // logits: [seqs.size(), vocab]. Appends each token to its sequence's history.
     Result<void> decode_batch(const std::vector<size_t>& seqs, const std::vector<int32_t>& tokens, std::vector<float>& logits);
-    uint64_t seq_bytes() const { return 2ull * n_kv_layers_ * kv_layer_bytes_ + uint64_t(n_recr_layers_) * (recr_s_layer_elems_ + recr_conv_layer_elems_) * sizeof(float); }
+    uint64_t seq_bytes() const { return uint64_t(n_kv_layers_) * (k_layer_bytes_ + kv_layer_bytes_) + uint64_t(n_recr_layers_) * (recr_s_layer_elems_ + recr_conv_layer_elems_) * sizeof(float); }
     // The same state as an in-memory blob (the file format), for keeping several conversations at hand.
     // allow_images: keep conversations that contain images (their tokens carry per-image ids). Only for blobs that
     // stay in this process; files refuse them, as the pictures themselves are not saved.
@@ -416,6 +450,9 @@ private:
 
     Qwen35TensorRef token_embd_;
     Qwen35TensorRef output_norm_;
+    Qwen35TensorRef output_hc_norm_, output_hc_down_, output_hc_up_; // Qwen4 final stream mix (replaces output_norm)
+    Qwen35TensorRef ple_table_;                                       // per_layer_token_embd (read row by row)
+    std::vector<float> ple_conv_w_;                                   // [channel][kernel] F32 copy of ple_conv1d
     Qwen35TensorRef output_w_;
     std::vector<Qwen35LayerWeights> layers_;
     std::vector<StreamGroupInfo> layer_groups_; // index = 0..n_layer_all-1 corresponding to blk.0..blk.N-1
@@ -430,7 +467,11 @@ private:
     uint32_t n_kv_layers_ = 0;
     KvCacheType kv_type_ = KvCacheType::BF16;
     size_t kv_row_bytes_ = 0;   // one cached row (head_dim values) in kv_type_
-    size_t kv_layer_bytes_ = 0; // one layer: n_head_kv x max_context rows
+    size_t kv_layer_bytes_ = 0; // one V layer: n_head_kv x max_context rows
+    // One K layer: the n_head_kv heads, plus (QSA) one more "head" whose row at position p holds the indexer's raw key
+    // of p in its first half and, at the first position of each finished block, the block's pooled key in the second.
+    size_t k_layer_bytes_ = 0;
+    size_t k_heads_store_ = 0;
     uint8_t* k_cache_ = nullptr;
     uint8_t* v_cache_ = nullptr;
     std::vector<uint16_t> kv_deq_k_, kv_deq_v_; // quantized cache read back as BF16 for long prefill batches
@@ -516,6 +557,7 @@ private:
     std::vector<float> gdn_gate_;
     std::vector<float> gdn_conv_out_;
     std::vector<float> gdn_out_;
+    std::vector<float> gdn_qkvz_tmp_, gdn_ba_tmp_; // merged Qwen4 projections before the split
     // MoE scratch
     std::vector<float>   moe_logits_;
     std::vector<int32_t> moe_sel_;
@@ -594,12 +636,42 @@ private:
     float loop_omega_ = 0.0f;
     std::vector<int32_t> loop_kv_idx_, loop_recr_idx_; // [pass * n_layer_all + il] for pass >= 1
     uint32_t cur_pass_ = 0;
+    void native_loop_norm(size_t n_tokens); // output_norm over hidden_ between native loop passes
+    // Final norm of n rows (in -> out): output_norm, or a copy when the trunk already ends in the hc head mix.
+    void final_norm(const float* in, float* out, size_t n);
+
+    // Hyper-connections (Qwen4)
+    std::vector<float> hc_res_;      // [M, hc, E] residual streams
+    std::vector<float> hc_xn_;       // [M, hc*E] normed streams
+    std::vector<float> hc_lo_;       // [M, low_rank + hc]
+    std::vector<float> hc_loc_;      // [M, low_rank] silu(lo / hc)
+    std::vector<float> hc_gate_;     // [M, hc*E]
+    std::vector<float> hc_inject_;   // [M, hc]
+    Q8ActBatch hc_act_;
+    bool pre_normed_ = false;        // layers take norm_buf_ as their (already mixed) input and skip their own norm
+    // Mixes the streams in hc_res_ into norm_buf_ (and the per-stream output weights into hc_inject_ if inject).
+    void hc_mix(size_t M, const Qwen35TensorRef& w_norm, const Qwen35TensorRef& w_down, const Qwen35TensorRef& w_up, bool inject);
+    // hc_res_[t, s] += hidden_[t] * 2*sigmoid(hc_inject_[t, s])
+    void hc_combine(size_t M);
+    Result<void> run_trunk_hc(size_t n_tokens, uint32_t pos0, bool prof, uint64_t qpf);
+    // PLE: adds the n-gram embedding branch to hc_res_ (layer il); tokens = the M tokens being evaluated.
+    Result<void> run_ple(uint32_t il, size_t M);
+    const int32_t* cur_tokens_ = nullptr; // tokens of the current eval (PLE hashes them)
+    size_t ple_state_off_ = 0;            // offset of the PLE history inside the PLE layer's conv-state slot
+    std::vector<float> ple_emb_, ple_key_, ple_val_, ple_q_, ple_gated_, ple_pad_;
+    std::vector<int32_t> ple_rows_;
+    Q8ActBatch ple_act_;
+    Q8ActBatch idx_act_;
+    std::vector<float> idx_k_buf_, idx_q_buf_, idx_pool_f32_;
+    std::vector<int32_t> qsa_cells_;
+    std::vector<uint32_t> qsa_ncells_;
     const LoopLayerAdapter* cur_lada_ = nullptr; // adapter for the layer being run (null = stock layer)
     bool cur_gated_ = false;
     uint32_t cur_pidx_ = 0, cur_ridx_ = 0;
     std::vector<float> loop_anchor_, loop_prev_, loop_prev2_, ffn_gate_buf_;
     // Replacement MTP head storage + seeding convention
     std::vector<std::vector<uint8_t>> mtp_head_store_;
+    std::vector<std::vector<uint8_t>> hc_store_; // private copies of the Qwen4 output mixer
     bool mtp_prenorm_ = false;          // MTP seed = pre-output-norm hidden (true) or post-norm (false)
     std::vector<float> mtp_seed_h_;     // hidden state that seeds the next MTP draft (last evaluated row)
     Result<void> load_mtp_head(const std::wstring& path);

@@ -53,6 +53,8 @@ add_library(winfer_core STATIC
     src/jit_x86/jit_kernels.cpp
     src/jit_x86/kv_quant.cpp
     src/kernels/ref_kernels.cpp
+    src/kernels/bf16.cpp
+    src/kernels/iq4.cpp
     src/kernels/kquant.cpp
     src/core/moe_cache.cpp
     src/kernels/nvfp4.cpp

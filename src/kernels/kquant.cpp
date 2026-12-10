@@ -1,4 +1,5 @@
 #include "kernels/kquant.hpp"
+#include "kernels/iq4.hpp"
 
 #include <immintrin.h>
 #include <algorithm>
@@ -289,6 +290,7 @@ void dequantize_row_kq_ref(const uint8_t* raw_row, float* y, size_t k, GGMLType 
 
 void prepare_q8k_activations(const float* x, size_t n_tokens, size_t k, Q8ActBatch& act, ComputePool* pool) {
     act.k_tokens = n_tokens;
+    act.k = k; // ensure_kq_rl / gathers size their tiles from it
     act.kq_rl_valid = false;
     act.kqs.resize(n_tokens * k);
     act.kd.resize(n_tokens * (k / QK));
@@ -462,11 +464,26 @@ void matmul_kq_multi(ComputePool& pool, const JitKernels& jk, const KqTarget* tg
             const KqTarget& T = tg[i];
             const uint64_t p = g - prefix[i];
             const size_t n_sb = T.cols / QK;
-            const size_t pb = n_sb * kq_layout(T.type).bytes;
-            const uint8_t* wp = T.w + p * pb;
-            float* op = T.out + p * 8;
             const Q8ActBatch& act = *T.act;
             const size_t M = act.k_tokens;
+            float* op = T.out + p * 8;
+            if (T.type == GGMLType::IQ4_XS) {
+                const uint8_t* wp = T.w + p * n_sb * 8 * 136;
+                if (nt == 0) {
+                    for (size_t tok = 0; tok < M; ++tok)
+                        iq4_xs_panel8_tile(wp, n_sb, act.kqs.data() + tok * act.k, act.kd.data() + tok * n_sb, 1,
+                                           op + tok * T.rows, T.rows);
+                } else {
+                    for (size_t t0 = 0; t0 < M; t0 += nt) {
+                        const size_t n = (std::min)(nt, M - t0);
+                        iq4_xs_panel8_tile(wp, n_sb, act.kqs_rl.data() + t0 * act.k, act.kd_rl.data() + t0 * n_sb, n,
+                                           op + t0 * T.rows, T.rows);
+                    }
+                }
+                continue;
+            }
+            const size_t pb = n_sb * kq_layout(T.type).bytes;
+            const uint8_t* wp = T.w + p * pb;
             if (nt == 0) {
                 for (size_t tok = 0; tok < M; ++tok) kq_panel_scalar(wp, n_sb, T.type, act, tok, op + tok * T.rows);
                 continue;

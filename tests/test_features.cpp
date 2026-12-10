@@ -175,6 +175,73 @@ void test_kv_quant() {
     std::printf("    PASS\n");
 }
 
+// Qwen4 QSA sparse attention: each token attends to its own list of cached positions. Must equal float attention
+// over exactly those (dequantized) rows, for every cache type, few tokens (split) and many tokens.
+void test_qsa_cells() {
+    std::printf("[0c] QSA sparse attention over chosen positions vs float reference (bf16 / q8_0 / q4_0)...\n");
+    ComputePool pool;
+    CHECK(pool.init(4, PowerProfile::Performance, false).has_value(), "pool");
+    const size_t H = 8, Hkv = 2, D = 64, max_seq = 3000, gqa = H / Hkv;
+    uint64_t rng = 777;
+    auto rnd = [&] { rng = rng * 6364136223846793005ull + 1442695040888963407ull; return float((rng >> 40) & 0xffff) / 32768.0f - 1.0f; };
+    for (KvCacheType t : {KvCacheType::BF16, KvCacheType::Q8_0, KvCacheType::Q4_0}) {
+        const size_t rb = kv_row_bytes(t, D);
+        std::vector<uint8_t> kc(Hkv * max_seq * rb), vc(Hkv * max_seq * rb);
+        std::vector<float> kd(Hkv * max_seq * D), vd(Hkv * max_seq * D), row(D);
+        for (size_t r = 0; r < Hkv * max_seq; ++r) {
+            for (size_t d = 0; d < D; ++d) row[d] = rnd() * 3.0f;
+            kv_store_row(t, row.data(), &kc[r * rb], D);
+            for (size_t d = 0; d < D; ++d) row[d] = rnd();
+            kv_store_row(t, row.data(), &vc[r * rb], D);
+            kv_load_row(t, &kc[r * rb], &kd[r * D], D);
+            kv_load_row(t, &vc[r * rb], &vd[r * D], D);
+        }
+        for (size_t n_tok : {size_t(1), size_t(3), size_t(24)}) {
+            std::vector<std::vector<int32_t>> cl(n_tok);
+            std::vector<uint32_t> nc(n_tok);
+            std::vector<float> q(n_tok * H * D), out(n_tok * H * D, -7.0f);
+            std::vector<const float*> qp(n_tok);
+            std::vector<float*> op(n_tok);
+            std::vector<const uint8_t*> kp(n_tok, kc.data()), vp(n_tok, vc.data());
+            std::vector<const int32_t*> cp(n_tok);
+            for (float& v : q) v = rnd();
+            for (size_t i = 0; i < n_tok; ++i) {
+                const size_t want = (i % 3 == 0) ? 2051 : (i % 3 == 1 ? 37 : 1);
+                for (size_t p = 0; p < max_seq && cl[i].size() < want; ++p)
+                    if (want == 1 || rnd() > 0.2f) cl[i].push_back(static_cast<int32_t>(p));
+                nc[i] = static_cast<uint32_t>(cl[i].size());
+                qp[i] = &q[i * H * D];
+                op[i] = &out[i * H * D];
+                cp[i] = cl[i].data();
+            }
+            attn_cells(pool, t, n_tok, qp.data(), kp.data(), vp.data(), cp.data(), nc.data(), op.data(), H, Hkv, D, max_seq, 0.125f);
+            double maxdiff = 0.0;
+            for (size_t i = 0; i < n_tok; ++i)
+                for (size_t h = 0; h < H; ++h) {
+                    const size_t kvh = h / gqa, n = nc[i];
+                    const float* qv = &q[(i * H + h) * D];
+                    std::vector<double> sc(n);
+                    double mx = -1e300, sum = 0.0;
+                    for (size_t j = 0; j < n; ++j) {
+                        double s = 0.0;
+                        for (size_t d = 0; d < D; ++d) s += double(qv[d]) * kd[(kvh * max_seq + cl[i][j]) * D + d];
+                        sc[j] = s * 0.125;
+                        mx = (std::max)(mx, sc[j]);
+                    }
+                    for (size_t j = 0; j < n; ++j) { sc[j] = std::exp(sc[j] - mx); sum += sc[j]; }
+                    for (size_t d = 0; d < D; ++d) {
+                        double o = 0.0;
+                        for (size_t j = 0; j < n; ++j) o += sc[j] * vd[(kvh * max_seq + cl[i][j]) * D + d];
+                        maxdiff = (std::max)(maxdiff, std::fabs(o / sum - out[(i * H + h) * D + d]));
+                    }
+                }
+            if (maxdiff > 1e-4) std::fprintf(stderr, "%s n_tok=%zu maxdiff %g\n", kv_cache_type_name(t), n_tok, maxdiff);
+            CHECK(maxdiff < 1e-4, "QSA sparse attention differs from the float reference");
+        }
+    }
+    std::printf("    PASS (1/3/24 tokens, 1 to 2051 positions each)\n");
+}
+
 // Writes a little F32 safetensors file.
 void write_safetensors(const std::filesystem::path& p, const std::vector<std::pair<std::string, std::pair<std::vector<uint64_t>, std::vector<float>>>>& ts) {
     std::string hdr = "{";
@@ -803,6 +870,7 @@ int main() {
     test_penalties();
     test_dry();
     test_kv_quant();
+    test_qsa_cells();
     test_lora();
     test_flags();
     test_model_lossless();
