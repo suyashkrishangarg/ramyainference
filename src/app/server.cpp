@@ -1641,6 +1641,42 @@ bool handle_models_api(SOCKET s, ServerState& st, const HttpRequest& req, const 
         send_response(s, 200, "OK", downloads_json());
         return true;
     }
+    // Hugging Face with the user's token: only for this computer's own page (the token stays on this computer).
+    if (path == "/ramyainfer/hf-account" && req.method == "GET") {
+        if (!manage || !same_origin(req)) { send_error(s, 403, "Forbidden", "only from this computer's own page"); return true; }
+        std::string src;
+        const bool has = !hf_token(&src).empty();
+        const std::string who = has ? hf_whoami() : std::string();
+        send_response(s, 200, "OK", std::string("{\"token\":") + (has ? "true" : "false") + ",\"source\":\"" + src +
+                                        "\",\"user\":\"" + json_escape(who) + "\"}");
+        return true;
+    }
+    if (path == "/ramyainfer/hf" && req.method == "GET") { // ?p=/api/models...: the Hugging Face API, signed in
+        if (!manage || !same_origin(req)) { send_error(s, 403, "Forbidden", "only from this computer's own page"); return true; }
+        const size_t q = req.path.find("?p=");
+        const std::string api = q == std::string::npos ? std::string() : req.path.substr(q + 3);
+        bool safe = api.rfind("/api/models", 0) == 0;
+        for (char c : api)
+            if (!std::isalnum(static_cast<unsigned char>(c)) && !std::strchr("/_.-?=&%,+:[]", c)) safe = false;
+        if (!safe) { send_error(s, 400, "Bad Request", "only /api/models queries"); return true; }
+        long code = 0;
+        // The panel URL-encodes the API path once; undo the encoding of the separators it needs.
+        std::string dec;
+        for (size_t i = 0; i < api.size(); ++i) {
+            if (api[i] == '%' && i + 2 < api.size()) {
+                const std::string h = api.substr(i + 1, 2);
+                if (h == "3F" || h == "3f") { dec += '?'; i += 2; continue; }
+                if (h == "26") { dec += '&'; i += 2; continue; }
+                if (h == "3D" || h == "3d") { dec += '='; i += 2; continue; }
+                if (h == "2F" || h == "2f") { dec += '/'; i += 2; continue; }
+            }
+            dec += api[i];
+        }
+        const std::string body = hf_api_get(dec, &code);
+        if (body.empty()) send_error(s, code ? static_cast<int>(code) : 502, "Bad Gateway", "Hugging Face did not answer");
+        else send_response(s, 200, "OK", body);
+        return true;
+    }
     if (path == "/ramyainfer/library" && req.method == "GET") {
         std::string loaded;
         { std::shared_lock<std::shared_mutex> lk(st.model_mu); loaded = narrow_utf8(st.engine_opts.model_path); }
@@ -1737,6 +1773,20 @@ bool handle_models_api(SOCKET s, ServerState& st, const HttpRequest& req, const 
         bool hit = false;
         for (auto& o : g_dl) if (o->id == id) { o->cancel = true; hit = true; }
         if (hit) ok(""); else send_error(s, 404, "Not Found", "no such download");
+    } else if (path == "/ramyainfer/hf-token") {
+        const std::string err = hf_token_save(get_str(*jr, "token"));
+        if (!err.empty()) { send_error(s, 400, "Bad Request", err); return true; }
+        std::string src;
+        const bool has = !hf_token(&src).empty();
+        long code = 0;
+        const std::string who = has ? hf_whoami(&code) : std::string();
+        if (!get_str(*jr, "token").empty() && who.empty() && code == 401 && src == "saved") {
+            hf_token_save("");
+            send_error(s, 400, "Bad Request", "Hugging Face did not accept this token");
+            return true;
+        }
+        ok(std::string(",\"token\":") + (has ? "true" : "false") + ",\"source\":\"" + src + "\",\"user\":\"" +
+           json_escape(who) + "\"");
     } else if (path == "/ramyainfer/use") {
         std::error_code ec;
         if (!is_model_file_path(arg) || !fs::is_regular_file(widen_utf8(arg), ec)) {

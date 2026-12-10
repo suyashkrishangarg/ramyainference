@@ -85,6 +85,23 @@ bool is_model_file_path(const std::string& path);
 std::string pick_model_path_dialog(bool folder);
 // Opens the file manager at `path` (the file selected), or at the folder itself.
 bool reveal_in_file_manager(const std::string& path);
+// Hugging Face access token (for private and gated repositories). Looked up in this order: the HF_TOKEN (or
+// HUGGING_FACE_HUB_TOKEN) environment variable, the one saved with `ramyainfer login` / the web page
+// (%APPDATA%\ramyainfer\hf_token), and the Hugging Face CLI's own (~/.cache/huggingface/token). It is only ever sent
+// to huggingface.co, and never on a command line. `source` gets "env", "saved", "hf-cli" or "".
+std::string hf_token(std::string* source = nullptr);
+// Saves (or with "" removes) the token in %APPDATA%\ramyainfer\hf_token. Returns "" or the error.
+std::string hf_token_save(const std::string& token);
+// The Hugging Face account name the token belongs to ("" if there is no token or it is not valid).
+std::string hf_whoami(long* http_code = nullptr);
+// Extra curl arguments that send the token, for huggingface.co URLs only ("" otherwise or without a token).
+std::string curl_hf_auth(const std::string& url);
+// GET https://huggingface.co<api_path> (an /api/ path) with the token; "" on failure.
+std::string hf_api_get(const std::string& api_path, long* http_code = nullptr);
+// ramyainfer login [token] / ramyainfer logout
+int cmd_login(int argc, char** argv);
+int cmd_logout();
+
 // Downloading a model file chosen in the web page's Hugging Face browser.
 struct HfFile {
     std::string url;   // https://huggingface.co/<repo>/resolve/main/<file>

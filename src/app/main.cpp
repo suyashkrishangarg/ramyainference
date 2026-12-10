@@ -1418,6 +1418,7 @@ void print_usage() {
         "  ramyainfer pull <name>           download one (example: ramyainfer pull qwen3.5-4b)\n"
         "  ramyainfer pull <owner>/<repo>   any GGUF model on Hugging Face (example: unsloth/Qwen3.5-4B-GGUF:Q8_0)\n"
         "  ramyainfer pull-mtp <model>      add the draft head of a Qwen3.5 model (4B+): faster, same answers\n"
+        "  ramyainfer login [token]         save a Hugging Face token, for private and gated models (logout: remove it)\n"
         "  ramyainfer models                every model on this computer (add <file or folder> / remove <path>)\n"
         "  ramyainfer chat                  chat in this window\n"
         "  ramyainfer web                   chat in your web browser\n"
@@ -1502,6 +1503,8 @@ int main(int argc, char** argv) {
     if (cmd == "pull" || cmd == "download") return cmd_pull(argc, argv);
     if (cmd == "pull-mtp") return cmd_pull_mtp(argc, argv);
     if (cmd == "models") return cmd_models(argc, argv);
+    if (cmd == "login") return cmd_login(argc, argv);
+    if (cmd == "logout") return cmd_logout();
     if (cmd == "help" || cmd == "-h" || cmd == "--help") { print_usage(); return 0; }
     if (cmd == "tokenize") return cmd_tokenize(argc, argv);
 

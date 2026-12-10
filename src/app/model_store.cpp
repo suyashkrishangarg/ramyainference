@@ -128,6 +128,42 @@ fs::path library_file() {
 #endif
 }
 
+fs::path config_dir() { const fs::path f = library_file(); return f.empty() ? fs::path() : f.parent_path(); }
+
+std::string trim_ws(std::string s) {
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
+    size_t i = 0;
+    while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+    return s.substr(i);
+}
+
+std::string read_small_file(const fs::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    if (!f) return {};
+    std::string s((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    return s.size() > 4096 ? std::string() : trim_ws(s);
+}
+
+std::string read_whole_file(const fs::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    return f ? std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>()) : std::string();
+}
+
+// A file only this user can read (Windows: new files in %APPDATA% / %LOCALAPPDATA% inherit the user-only folder ACL).
+bool write_private_file(const fs::path& p, const std::string& body) {
+    std::error_code ec;
+    fs::create_directories(p.parent_path(), ec);
+    {
+        std::ofstream o(p, std::ios::binary | std::ios::trunc);
+        o << body;
+        if (!o.flush()) return false;
+    }
+#ifndef _WIN32
+    fs::permissions(p, fs::perms::owner_read | fs::perms::owner_write, ec);
+#endif
+    return true;
+}
+
 bool save_library(const ModelLibrary& lib) {
     const fs::path f = library_file();
     if (f.empty()) return false;
@@ -180,6 +216,66 @@ std::vector<std::pair<fs::path, int>> app_model_dirs() { // {folder, how deep to
 } // namespace
 
 bool is_model_file_path(const std::string& path) { return is_model_file(u8path(path)); }
+
+std::string hf_token(std::string* source) {
+    auto ok = [](const std::string& t) { return t.size() >= 8 && t.size() <= 512 && t.find_first_of(" \t\r\n\"'") == std::string::npos; };
+    for (const char* v : {"HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"}) {
+        const std::string t = trim_ws(path_utf8(env_path(v)));
+        if (ok(t)) { if (source) *source = "env"; return t; }
+    }
+    if (const fs::path d = config_dir(); !d.empty())
+        if (const std::string t = read_small_file(d / "hf_token"); ok(t)) { if (source) *source = "saved"; return t; }
+    fs::path hf = env_path("HF_HOME");
+    if (hf.empty()) {
+#ifdef _WIN32
+        const fs::path home = env_path("USERPROFILE");
+#else
+        const fs::path home = env_path("HOME");
+#endif
+        if (!home.empty()) hf = home / ".cache" / "huggingface";
+    }
+    if (!hf.empty())
+        if (const std::string t = read_small_file(hf / "token"); ok(t)) { if (source) *source = "hf-cli"; return t; }
+    if (source) source->clear();
+    return {};
+}
+
+std::string hf_token_save(const std::string& token) {
+    const fs::path d = config_dir();
+    if (d.empty()) return "no settings folder";
+    std::error_code ec;
+    if (token.empty()) {
+        fs::remove(d / "hf_token", ec);
+        fs::remove(d / "hf_auth_header", ec);
+        return {};
+    }
+    const std::string t = trim_ws(token);
+    if (t.size() < 8 || t.size() > 512 || t.find_first_of(" \t\r\n\"'") != std::string::npos) return "that does not look like a token";
+    return write_private_file(d / "hf_token", t + "\n") ? std::string() : "cannot save the token";
+}
+
+std::string curl_hf_auth(const std::string& url) {
+    if (url.rfind("https://huggingface.co/", 0) != 0) return {}; // the token goes to Hugging Face only
+    const std::string t = hf_token();
+    const fs::path d = config_dir();
+    if (t.empty() || d.empty()) return {};
+    // curl reads the header from a file (-H @file), so the token is not visible in the list of running programs.
+    // curl does not forward it when Hugging Face redirects the download to its file servers.
+    const fs::path hdr = d / "hf_auth_header";
+    if (read_small_file(hdr) != "Authorization: Bearer " + t && !write_private_file(hdr, "Authorization: Bearer " + t + "\n"))
+        return {};
+    return " -H @\"" + path_utf8(hdr) + "\"";
+}
+
+int cmd_logout() {
+    std::string src;
+    hf_token(&src);
+    hf_token_save("");
+    if (src == "env") std::printf("The token comes from the HF_TOKEN environment variable; remove it there.\n");
+    else if (src == "hf-cli") std::printf("The token comes from the Hugging Face CLI; run `hf auth logout` to remove it.\n");
+    else std::printf("Signed out (the saved Hugging Face token was deleted).\n");
+    return 0;
+}
 
 ModelLibrary load_model_library() {
     ModelLibrary lib;
@@ -464,7 +560,7 @@ bool download(const std::string& url, const fs::path& dest, double expect_bytes,
     else std::printf("Downloading %s into the 'models' folder.\n", what);
     std::string cmd;
     if (have_command("curl")) {
-        cmd = "curl -L --fail --retry 5 --retry-delay 3 -C - -o \"" + part + "\" \"" + url + "\"";
+        cmd = "curl -L --fail --retry 5 --retry-delay 3 -C -" + curl_hf_auth(url) + " -o \"" + part + "\" \"" + url + "\"";
     } else if (have_command("wget")) {
         cmd = "wget -c -O \"" + part + "\" \"" + url + "\"";
     } else {
@@ -492,7 +588,7 @@ bool download(const std::string& url, const fs::path& dest, double expect_bytes,
 // Writes bytes [first, last] of `url` (or the whole file when first < 0) to `out`; returns its contents.
 bool http_get(const std::string& url, const fs::path& out, long long first, long long last, std::string& body) {
     if (!have_command("curl")) return false;
-    std::string cmd = "curl -s -L --fail --retry 5 --retry-delay 3 ";
+    std::string cmd = "curl -s -L --fail --retry 5 --retry-delay 3" + curl_hf_auth(url) + " ";
     if (first >= 0) cmd += "-r " + std::to_string(first) + "-" + std::to_string(last) + " ";
     cmd += "-o \"" + path_utf8(out) + "\" \"" + url + "\"";
     const int rc = std::system(cmd.c_str());
@@ -522,20 +618,20 @@ int pull_from_hf(const std::string& spec, bool vision) {
     }
     std::error_code ec;
     fs::create_directories("models", ec);
-    const fs::path info = fs::path("models") / ".pull-info.json";
-    const std::string api = "https://huggingface.co/api/models/" + repo + "?blobs=true";
     std::printf("Looking up %s on Hugging Face ...\n", repo.c_str());
-    const std::string cmd = have_command("curl") ? "curl -s -L --fail -o \"" + path_utf8(info) + "\" \"" + api + "\""
-                                                 : "wget -q -O \"" + path_utf8(info) + "\" \"" + api + "\"";
-    const int rc = std::system(cmd.c_str());
-    std::string body;
-    { std::ifstream f(info, std::ios::binary); body.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()); }
-    fs::remove(info, ec);
-    if (rc != 0 || body.empty()) {
-        std::fprintf(stderr, "Could not find %s on Hugging Face (check the name; private and gated repositories are not "
-                             "supported).\n", repo.c_str());
+    long code = 0;
+    const std::string body = hf_api_get("/api/models/" + repo + "?blobs=true", &code);
+    if (body.empty()) {
+        if (code == 0) std::fprintf(stderr, "Could not reach Hugging Face (is curl installed and the internet on?).\n");
+        else if (hf_token().empty())
+            std::fprintf(stderr, "Could not find %s on Hugging Face. Check the name; if it is private, sign in first with "
+                                 "`ramyainfer login`.\n", repo.c_str());
+        else std::fprintf(stderr, "Could not find %s on Hugging Face, or your token cannot see it.\n", repo.c_str());
         return 1;
     }
+    if (const auto g = parse_json(body); g && g->get("gated") && !(g->get("gated")->as_bool() && !*g->get("gated")->as_bool()))
+        std::printf("%s is gated. If the download fails, %s and accept its terms at https://huggingface.co/%s\n", repo.c_str(),
+                    hf_token().empty() ? "sign in with `ramyainfer login`" : "make sure your account", repo.c_str());
     auto js = parse_json(body);
     const JsonValue* sib = js ? js->get("siblings") : nullptr;
     if (!sib || !sib->as_array()) { std::fprintf(stderr, "Unexpected answer from Hugging Face for %s.\n", repo.c_str()); return 1; }
@@ -624,6 +720,65 @@ int pull_from_hf(const std::string& spec, bool vision) {
 
 } // namespace
 
+std::string hf_api_get(const std::string& api_path, long* http_code) {
+    if (http_code) *http_code = 0;
+    if (api_path.rfind("/api/", 0) != 0 || api_path.find_first_of(" \"'\\<>|^`\r\n") != std::string::npos ||
+        !have_command("curl"))
+        return {};
+    std::error_code ec;
+    static std::atomic<int> seq{0};
+    const fs::path dir = config_dir().empty() ? fs::temp_directory_path(ec) : config_dir();
+    fs::create_directories(dir, ec);
+    const fs::path out = dir / (".api-" + std::to_string(++seq) + ".json"), hdr = dir / (".api-" + std::to_string(seq) + ".hdr");
+    const std::string url = "https://huggingface.co" + api_path;
+    const std::string cmd = "curl -s -L --max-time 30" + curl_hf_auth(url) + " -D \"" + path_utf8(hdr) + "\" -o \"" +
+                            path_utf8(out) + "\" \"" + url + "\"";
+    const int rc = std::system(cmd.c_str());
+    std::string body = read_whole_file(out), heads = read_whole_file(hdr);
+    fs::remove(out, ec);
+    fs::remove(hdr, ec);
+    long code = 0;
+    for (size_t p = heads.find("HTTP/"); p != std::string::npos; p = heads.find("HTTP/", p + 1)) // the last status line
+        if (const size_t sp = heads.find(' ', p); sp != std::string::npos) code = std::atol(heads.c_str() + sp + 1);
+    if (http_code) *http_code = code;
+    return rc == 0 && code >= 200 && code < 300 ? body : std::string();
+}
+
+std::string hf_whoami(long* http_code) {
+    if (http_code) *http_code = 0;
+    if (hf_token().empty()) return {};
+    auto js = parse_json(hf_api_get("/api/whoami-v2", http_code));
+    const JsonValue* n = js ? js->get("name") : nullptr;
+    return n && n->as_string() ? *n->as_string() : std::string();
+}
+
+int cmd_login(int argc, char** argv) {
+    std::string token = argc >= 3 ? argv[2] : "";
+    if (token.empty()) {
+        std::printf("Paste your Hugging Face access token (make one at https://huggingface.co/settings/tokens, \"Read\" "
+                    "access is enough), then press Enter:\n> ");
+        std::fflush(stdout);
+        char buf[600] = {};
+        if (!std::fgets(buf, sizeof(buf), stdin)) return 1;
+        token = trim_ws(buf);
+    }
+    if (const std::string e = hf_token_save(token); !e.empty()) { std::fprintf(stderr, "%s\n", e.c_str()); return 1; }
+    std::string src;
+    hf_token(&src);
+    if (src == "env") std::printf("Saved, but the HF_TOKEN environment variable is set and is used first.\n");
+    long code = 0;
+    const std::string who = hf_whoami(&code);
+    if (who.empty()) {
+        if (code == 401 && src == "saved") {
+            hf_token_save("");
+            std::fprintf(stderr, "Hugging Face did not accept this token, so it was not saved.\n");
+        } else std::fprintf(stderr, "Saved, but Hugging Face could not be reached to check it.\n");
+        return 1;
+    }
+    std::printf("Signed in to Hugging Face as %s. Private and gated models can now be downloaded.\n", who.c_str());
+    return 0;
+}
+
 std::string hf_plan(const std::string& repo, const std::string& file, bool vision, std::vector<HfFile>& out) {
     out.clear();
     if (std::count(repo.begin(), repo.end(), '/') != 1 || !safe_hf_part(repo, true) || !safe_hf_part(file, true) ||
@@ -633,9 +788,14 @@ std::string hf_plan(const std::string& repo, const std::string& file, bool visio
     fs::create_directories("models", ec);
     static std::atomic<int> seq{0};
     const fs::path tmp = fs::path("models") / (".hf-info-" + std::to_string(++seq) + ".json");
-    std::string body;
-    if (!http_get("https://huggingface.co/api/models/" + repo + "?blobs=true", tmp, -1, -1, body))
-        return "cannot read " + repo + " on Hugging Face (private and gated repositories are not supported)";
+    long code = 0;
+    const std::string body = hf_api_get("/api/models/" + repo + "?blobs=true", &code);
+    if (body.empty()) {
+        if (code == 401 || code == 404)
+            return hf_token().empty() ? repo + " was not found. If it is private, sign in with a Hugging Face token first"
+                                      : repo + " was not found, or your Hugging Face token cannot see it";
+        return "cannot reach Hugging Face for " + repo + (code ? " (HTTP " + std::to_string(code) + ")" : std::string());
+    }
     auto js = parse_json(body);
     const JsonValue* sib = js ? js->get("siblings") : nullptr;
     if (!sib || !sib->as_array()) return "unexpected answer from Hugging Face for " + repo;
@@ -650,6 +810,15 @@ std::string hf_plan(const std::string& repo, const std::string& file, bool visio
     }
     if (!sizes.count(file)) return file + " is not in " + repo;
     const std::string base = "https://huggingface.co/" + repo + "/resolve/main/";
+    // A gated model: its files need a token whose account accepted the model's terms. Ask for one byte to check.
+    if (const JsonValue* g = js->get("gated"); g && !(g->as_bool() && !*g->as_bool())) {
+        std::string probe;
+        if (!http_get(base + file, tmp, 0, 0, probe))
+            return hf_token().empty()
+                       ? repo + " is gated: sign in with a Hugging Face token, and accept its terms at https://huggingface.co/" + repo
+                       : "your Hugging Face account has no access to " + repo +
+                             " yet: accept its terms at https://huggingface.co/" + repo;
+    }
     auto add = [&](const std::string& name, const std::string& dest_name, bool optional) {
         out.push_back({base + name + "?download=true", path_utf8(fs::path("models") / u8path(dest_name)), dest_name,
                        sizes[name], optional});
@@ -696,7 +865,8 @@ std::string hf_download(const HfFile& f, const std::atomic<bool>& cancel, std::s
         if (j) SetInformationJobObject(j, JobObjectExtendedLimitInformation, &li, sizeof(li));
         return j;
     }();
-    std::wstring cmd = L"curl.exe -s -L --fail --retry 5 --retry-delay 3 -C - -o \"" + part.wstring() + L"\" \"" +
+    std::wstring cmd = L"curl.exe -s -L --fail --retry 5 --retry-delay 3 -C -" + u8path(curl_hf_auth(f.url)).wstring() +
+                       L" -o \"" + part.wstring() + L"\" \"" +
                        fs::path(u8path(f.url)).wstring() + L"\"";
     STARTUPINFOW si{};
     si.cb = sizeof(si);
@@ -716,7 +886,7 @@ std::string hf_download(const HfFile& f, const std::atomic<bool>& cancel, std::s
     if (code != 0) return "the download stopped (curl code " + std::to_string(code) + "); try again to continue it";
 #else
     std::string q = path_utf8(part), u = f.url;
-    const int rc = std::system(("curl -s -L --fail --retry 5 --retry-delay 3 -C - -o '" + q + "' '" + u + "'").c_str());
+    const int rc = std::system(("curl -s -L --fail --retry 5 --retry-delay 3 -C -" + curl_hf_auth(u) + " -o '" + q + "' '" + u + "'").c_str());
     if (cancel.load()) return "cancelled";
     if (rc != 0) return "the download stopped; try again to continue it";
 #endif

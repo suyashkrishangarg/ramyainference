@@ -131,6 +131,16 @@ Without `:...` it picks `Q4_K_M` (a good balance of size and quality). If the na
 the files the page has. The model must be a GGUF file of a kind this program supports
 (see [Supported models](#supported-models-and-formats)).
 
+**Private and gated models.** Some models are private (only their owner's account can see them) or *gated* (their
+page asks you to accept terms first). For these, sign in once with a Hugging Face access token:
+
+1. Make a token at https://huggingface.co/settings/tokens ("Read" access is enough).
+2. Run `ramyainfer login` and paste it (or sign in under **Models → Account** in the web page).
+3. For a gated model, open its page on huggingface.co and accept its terms with the same account.
+
+`ramyainfer logout` deletes the saved token. A token in the `HF_TOKEN` environment variable, or one saved by the
+Hugging Face CLI (`hf auth login`), is used too. The token stays on your computer and is sent only to huggingface.co.
+
 | Your computer's memory | Good choice | Download |
 |---|---|---|
 | 4 GB | `qwen3.5-0.8b` (fast, simple answers) or `qwen3.5-2b` (a bit smarter) | 0.8–2 GB |
@@ -245,6 +255,7 @@ Built programs in `build/`:
 | `web [-m model]` | server + opens the chat page in the browser |
 | `serve [-m model]` | OpenAI-compatible HTTP server (and the chat page at `/`) |
 | `pull [name]` | list / download tested models into `./models` (resumable; uses `curl` or `wget`), with their vision file |
+| `login [token]` / `logout` | save (or delete) a Hugging Face token for private and gated models |
 | `pull <owner>/<repo>[:QUANT]` | any GGUF repository on Hugging Face; default `Q4_K_M`, else `Q8_0`. Also fetches the repo's `mmproj` (F16) as `mmproj-<model>-F16.gguf`. `--no-vision` skips it. Models split into parts (`-00001-of-…`) are downloaded part by part |
 | `run -m model -p "text"` | complete a raw prompt (no chat template) and print speed |
 | `bench -m model` | llama-bench-style prefill/decode benchmark |
@@ -553,29 +564,41 @@ file stays where it is). `-m` takes any path, for example `ramyainfer chat -m "D
 read-only drive), the `.packed` file goes to `%LOCALAPPDATA%\ramyainfer\packed` instead. The original file is never
 changed. The list is kept in `%APPDATA%\ramyainfer\library.json`.
 
-In the web page, the **Models** button (bottom right) lists every model with its folder:
+In the web page, the **Models** button (bottom right) opens the Models window. It has four sections on the left.
+
+**This computer** lists every model with its folder, size and quantization. Models too big for this computer's
+memory are marked. A filter box at the top narrows the list.
 
 - **Use** switches the chat to that model.
-- **Show in folder** opens it in File Explorer.
-- **Open a model file...** and **Add a folder...** open the Windows file picker. The picker can appear behind the
-  browser window; look for it in the taskbar.
+- The folder icon opens it in File Explorer.
+- **Add file** and **Add folder** open the Windows file picker. The picker can appear behind the browser window; look
+  for it in the taskbar.
 
-**Browsing Hugging Face.** The panel's **Hugging Face** tab searches Hugging Face live as you type. You can sort by
-most downloaded, trending, newest or most liked. Each result shows:
+**Discover** searches Hugging Face live as you type. Sort with **Popular**, **Trending**, **Newest** or **Most liked**.
+**Only models that run here** (on by default) hides models of a type ramyainfer cannot run yet. Each result shows:
 
-- the model's architecture, marked **runs here** or **not supported yet**;
-- its size in parameters, downloads, likes and the date it was last updated.
+- **Runs here**, its size in parameters and its context length;
+- **Private** or **Gated** when that applies;
+- downloads, likes and when it was last updated.
 
-**Files** lists the repository's downloads, with:
+**See files** lists the repository's downloads. For each file you see:
 
-- the size (a model split into parts counts as one file);
-- the quantization, and whether that format runs here yet;
-- whether it fits this computer's memory.
+- its size (a model split into parts counts as one file) and quantization;
+- a bar comparing its size with this computer's memory: **Fits in memory**, **Tight fit** or **Bigger than memory**;
+- **Recommended** on the smallest Q4_K_M that fits;
+- **Draft helper** on files that only speed up another model (not chat models);
+- **Format not supported yet** for quantizations ramyainfer cannot run.
 
-**Download** fetches the file into the `models` folder with a progress bar. Cancel stops it, and Resume continues
-where it stopped. The download includes the model's vision file and, for Qwen3.5 4B and larger, its draft head. When
-it finishes, **Use** loads it. The search goes from your browser straight to huggingface.co; downloads are made by
-ramyainfer with `curl` and stop when the server closes. Private and gated repositories are not supported.
+**Download** fetches the file into the `models` folder. **Downloads** shows the progress. Cancel stops a download,
+and Resume continues where it stopped. The download includes the model's vision file and, for Qwen3.5 4B and larger,
+its draft head. When it finishes, **Use** loads it. Downloads are made by ramyainfer with `curl` and stop when the
+server closes.
+
+**Account** is where you sign in to Hugging Face with an access token (see
+[private and gated models](#choosing-a-model)). Signed in, Discover also shows your private models, and gated models
+download once you have accepted their terms. Without a token, the search goes from your browser straight to
+huggingface.co. With one, it goes through ramyainfer, which adds the token. Opening the page at
+`http://127.0.0.1:8080/#models` opens the Models window directly.
 
 You can also paste a path. A request may also name a model by its full path (`"model": "D:\\AI\\x.gguf"`). Adding,
 switching by path and opening windows work only while the server listens on this computer alone (`--host 127.0.0.1`,
