@@ -674,6 +674,12 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
     const uint32_t n_nextn  = static_cast<uint32_t>(gf.get_u64(ak("nextn_predict_layers")).value_or(0));
     cfg_.has_mtp            = (n_nextn > 0 && cfg_.n_layer_all > n_nextn);
     cfg_.n_layer            = cfg_.has_mtp ? (cfg_.n_layer_all - n_nextn) : cfg_.n_layer_all;
+    // Some quantizations keep the metadata (nextn_predict_layers, block_count) but drop the MTP tensors: treat the
+    // model as one without a head instead of refusing it.
+    if (cfg_.has_mtp && !pf.find_tensor(("blk." + std::to_string(cfg_.n_layer) + ".nextn.eh_proj.weight").c_str())) {
+        cfg_.has_mtp = false;
+        cfg_.n_layer_all = cfg_.n_layer;
+    }
     // GGUF conversions usually drop the MTP layer that the original checkpoint has; --mtp-head (the checkpoint's
     // mtp.* tensors, see `ramyainfer pull`) adds it back as one extra layer that lives only in RAM.
     synth_mtp_ = (!cfg_.has_mtp && !cfg.mtp_head.empty());
@@ -3132,6 +3138,7 @@ Result<void> Qwen35Model::init_moe_runtime(const Qwen35RunConfig& cfg, uint64_t 
     load_stats_.hot_bytes += moe_cache_arena_.size;
     load_stats_.used_ioring = io_.capabilities().ioring_available;
     load_stats_.active_mem_mode = "MOE_STRATA_CACHE";
+    pool_.prefer_pcores_for_decode();
     return {};
 }
 

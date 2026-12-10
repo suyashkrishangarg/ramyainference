@@ -2,6 +2,7 @@
 
 #include "core/types.hpp"
 #include <atomic>
+#include <cstdlib>
 #include <cstdint>
 #include <functional>
 #include <thread>
@@ -66,6 +67,9 @@ public:
     // raise memory-bound decode (Inkling-2-Mini tg32 ~8.3 vs ~7.5 t/s without); with 6 P-cores (i5-13450HX, PR #1)
     // the P-cores alone did better. RI_DECODE_ECORES=0/1 overrides.
     bool decode_ecores() const { return decode_ecores_; }
+    // Models that stream MoE experts from disk decode faster on the P-cores alone (Qwen4-35B-A3B on the i5-13420H:
+    // 3.54 vs 2.85 t/s, 6 of 6 alternating runs). Ignored when RI_DECODE_ECORES is set.
+    void prefer_pcores_for_decode() { if (!std::getenv("RI_DECODE_ECORES")) decode_ecores_ = false; }
 
     // Temporarily recruits hybrid E-cores for parallel_for_range & warms spin windows during batched M>=2 passes.
     void set_batch_boost(bool enable);

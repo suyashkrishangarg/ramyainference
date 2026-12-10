@@ -1183,6 +1183,7 @@ std::string props_json(const ServerState& st) {
     const ChatEngine& e = *st.engine;
     const std::string n_ctx = std::to_string(e.context());
     const bool inkling = e.style() == ChatStyle::Inkling;
+    const bool levels = inkling || e.style() == ChatStyle::Qwen4; // the UI's Low / Medium / High pick an effort
     std::string j = "{\"default_generation_settings\":{\"params\":{\"temperature\":0.7,\"top_k\":20,\"top_p\":0.8,"
                     "\"min_p\":0.0,\"max_tokens\":-1,\"n_predict\":-1,\"stream\":false,"
                     "\"samplers\":[\"top_k\",\"top_p\",\"min_p\",\"temperature\"],\"reasoning_format\":\"auto\"},"
@@ -1193,13 +1194,14 @@ std::string props_json(const ServerState& st) {
          ",\"video\":false,\"audio\":false},"
          "\"endpoint_slots\":true,\"endpoint_props\":false,\"endpoint_metrics\":false,\"ui\":true,\"ui_settings\":{},";
     j += "\"chat_template\":\"" + json_escape(e.chat_template()) + "\",";
-    // Thinking: Qwen has on/off (the UI's Off / Low / Medium / High all map to on); Inkling has effort levels.
+    // Thinking: Qwen3.5 has on/off (the UI's Off / Low / Medium / High all map to on); Inkling and Qwen4 have effort
+    // levels (Qwen4: low / high = its default / xhigh; Low thinks far less, which on a slow PC is most of the wait).
     j += std::string("\"chat_template_caps\":{\"supports_object_arguments\":false,\"supports_parallel_tool_calls\":false,"
                      "\"supports_preserve_reasoning\":false,\"supports_reasoning_effort\":") +
-         (inkling ? "true" : "false") +
+         (levels ? "true" : "false") +
          ",\"supports_string_content\":true,\"supports_system_role\":true,\"supports_tool_calls\":false,"
          "\"supports_tools\":false,\"supports_typed_content\":false,\"reasoning_effort_levels\":" +
-         (inkling ? "[\"low\",\"medium\",\"high\"]" : "[]") + ",\"reasoning_effort_rejected\":[]},";
+         (levels ? "[\"low\",\"medium\",\"high\"]" : "[]") + ",\"reasoning_effort_rejected\":[]},";
     j += "\"build_info\":\"ramyainfer\",\"is_sleeping\":false,\"cors_proxy_enabled\":false,";
     // Ours (used by /lite and scripts).
     j += "\"n_ctx\":" + n_ctx + ",\"chat_format\":\"" + style_name(e.style()) + "\",\"architecture\":\"" +
