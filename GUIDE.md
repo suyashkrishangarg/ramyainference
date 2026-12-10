@@ -178,7 +178,7 @@ Enter. To pick one directly: `ramyainfer chat -m models\Qwen3.5-4B-Q4_K_M.gguf`.
 - **Architectures:** `qwen3` (dense Qwen3), `qwen35` (Qwen3.5 Gated DeltaNet hybrids, incl. Ternary Bonsai with Prism
   Hadamard and MTP), `qwen3moe` (Qwen3 MoE), `qwen35moe` (Qwen3.5/3.6 hybrid DeltaNet + MoE, e.g. Qwen3.6-35B-A3B),
   `inkling2`, `inkling2_loop` (Inkling 2 Mini), `nanbeige` (Nanbeige4.3-3B: 22 layers run twice with shared weights,
-  SentencePiece tokenizer; BF16, Q8_0 and Q4_K_M files), `qwen4exp` (Qwen4-35B-A3B: 4 parallel residual streams
+  SentencePiece tokenizer; tested with the BF16 and Q4_K_M files), `qwen4exp` (Qwen4-35B-A3B: 4 parallel residual streams
   ("hyper-connections"), an n-gram memory table at layer 1, and QSA sparse attention: past 2,048 tokens each attention
   layer reads only the 2,048 earlier positions a small indexer scores highest, so long conversations stay fast).
 - **Weight formats:** `Q8_0`, `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS`, `IQ4_NL`, `NVFP4`, `PQ2_0`, `PTQ1_0`,
