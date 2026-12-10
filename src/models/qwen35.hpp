@@ -109,6 +109,7 @@ struct Qwen35RunConfig {
     IsaTier       max_isa = IsaTier::AVX10_2;
     Qwen35MemMode mem_mode = Qwen35MemMode::Auto;
     bool          use_mtp = true;
+    bool          speculate = false; // generation will speculate (Qwen4 loads its MTP head only then)
     uint32_t      mtp_draft_steps = 3;
     uint32_t      prefill_chunk = 512; // prompt tokens per prefill pass (bounds scratch memory)
     KvCacheType   kv_cache_type = KvCacheType::BF16; // q8_0 / q4_0 shrink the attention cache (CPU layers)
@@ -141,6 +142,7 @@ struct Qwen35TensorRef {
     uint32_t       layer = 0xFFFFFFFFu;
     bool           hadamard = false;
     bool           gdn_v_perm = false;
+    bool           owned = false; // ptr is a private load-time copy: never rebound to the file mapping
     uint32_t       n_expert = 0;      // 3-D expert tensors: rows are per expert
     uint64_t       expert_stride = 0; // packed bytes per expert
 };
@@ -180,6 +182,7 @@ struct Qwen35LayerWeights {
     Qwen35TensorRef nextn_eh_proj;
     Qwen35TensorRef nextn_shared_head_norm;
     Qwen35TensorRef nextn_shared_head;
+    Qwen35TensorRef nextn_hc_head_norm, nextn_hc_head_down, nextn_hc_head_up; // Qwen4 MTP output mixer
 
     // MoE FFN
     bool is_moe = false;
@@ -653,7 +656,11 @@ private:
     void hc_mix(size_t M, const Qwen35TensorRef& w_norm, const Qwen35TensorRef& w_down, const Qwen35TensorRef& w_up, bool inject);
     // hc_res_[t, s] += hidden_[t] * 2*sigmoid(hc_inject_[t, s])
     void hc_combine(size_t M);
-    Result<void> run_trunk_hc(size_t n_tokens, uint32_t pos0, bool prof, uint64_t qpf);
+    Result<void> run_trunk_hc(size_t n_tokens, uint32_t pos0, bool deferred, bool prof, uint64_t qpf);
+    // Width of the hidden state the MTP head reads: n_embd, or hc * n_embd (Qwen4: the residual streams).
+    size_t mtp_hd() const { return cfg_.hc ? size_t(cfg_.hc) * cfg_.n_embd : cfg_.n_embd; }
+    // After a partly accepted verify: the PLE history as if only the first k tokens had been evaluated.
+    void ple_commit_prefix(size_t k);
     // PLE: adds the n-gram embedding branch to hc_res_ (layer il); tokens = the M tokens being evaluated.
     Result<void> run_ple(uint32_t il, size_t M);
     const int32_t* cur_tokens_ = nullptr; // tokens of the current eval (PLE hashes them)

@@ -107,6 +107,7 @@ public:
         rc.max_isa = o.max_isa;
         rc.mem_mode = o.mem_mode;
         rc.gpu_mode = o.gpu_mode;
+        rc.speculate = o.speculate;
         if (!parse_kv_cache_type(o.cache_type, rc.kv_cache_type))
             return fail("--cache-type takes bf16, q8_0 or q4_0 (got '" + o.cache_type + "')");
         for (const std::string& l : o.loras) rc.loras.push_back(parse_lora_arg(l));

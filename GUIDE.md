@@ -180,7 +180,9 @@ Enter. To pick one directly: `ramyainfer chat -m models\Qwen3.5-4B-Q4_K_M.gguf`.
   `inkling2`, `inkling2_loop` (Inkling 2 Mini), `nanbeige` (Nanbeige4.3-3B: 22 layers run twice with shared weights,
   SentencePiece tokenizer; tested with the BF16 and Q4_K_M files), `qwen4exp` (Qwen4-35B-A3B: 4 parallel residual streams
   ("hyper-connections"), an n-gram memory table at layer 1, and QSA sparse attention: past 2,048 tokens each attention
-  layer reads only the 2,048 earlier positions a small indexer scores highest, so long conversations stay fast).
+  layer reads only the 2,048 earlier positions a small indexer scores highest, so long conversations stay fast). Its built-in
+  draft head (MTP) is used only with `--speculate`: on a PC whose RAM is smaller than the model it measured slower than
+  plain decoding (each check reads more experts from the disk), so it is off by default.
 - **Weight formats:** `Q8_0`, `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS`, `IQ4_NL`, `NVFP4`, `PQ2_0`, `PTQ1_0`,
   `F32`/`BF16`. Not yet: other `IQ*` types, `Q2_K`, `Q3_K`.
 - **Split files:** a model published in parts (`name-00001-of-00002.gguf`, `…-00002-of-00002.gguf`) is joined

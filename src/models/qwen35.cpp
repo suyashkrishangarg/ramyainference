@@ -121,6 +121,7 @@ void for_each_dense_moe_tensor(Qwen35LayerWeights& lw, Fn&& fn) {
             &lw.ssm_conv1d, &lw.ssm_norm, &lw.ssm_out,
             &lw.attn_q, &lw.attn_k, &lw.attn_v, &lw.attn_output, &lw.attn_q_norm, &lw.attn_k_norm,
             &lw.nextn_enorm, &lw.nextn_hnorm, &lw.nextn_eh_proj, &lw.nextn_shared_head_norm, &lw.nextn_shared_head,
+            &lw.nextn_hc_head_norm, &lw.nextn_hc_head_down, &lw.nextn_hc_head_up,
             &lw.ffn_gate_inp, &lw.ffn_gate_inp_shexp, &lw.ffn_gate_shexp, &lw.ffn_up_shexp, &lw.ffn_down_shexp,
             &lw.hc_attn_norm, &lw.hc_attn_down_inject, &lw.hc_attn_up, &lw.hc_ffn_norm, &lw.hc_ffn_down_inject, &lw.hc_ffn_up,
             &lw.ple_key, &lw.ple_value, &lw.ple_conv1d, &lw.ple_norm_key, &lw.ple_norm_query, &lw.ple_norm_conv,
@@ -806,7 +807,8 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
                         "`ramyainfer pack <model.gguf>`");
         }
         if (is_kquant(static_cast<GGMLType>(wt->src_type)) && wt->pack_type != P_ROWPANEL8_KQ &&
-            std::string_view(name) != "token_embd.weight") {
+            std::string_view(name) != "token_embd.weight" &&
+            !(cfg_.hc && wt->pack_type == P_IDENTITY && std::string_view(name).ends_with("_down_inject.weight"))) {
             return fail(std::string("K-quant tensor '") + name + "' is not RowPanel8-packed (rows must be a multiple of 8; "
                         "use sidecar `pack`, not --inplace)");
         }
@@ -852,7 +854,8 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
     cfg_.tied_embeddings = (output_w_.bytes == 0);
     if (token_embd_.rows > 0) cfg_.vocab_size = static_cast<uint32_t>(token_embd_.rows);
 
-    const bool use_mtp = (cfg_.has_mtp && cfg.use_mtp && cfg_.hc == 0); // Qwen4's hc-wide MTP head is not implemented yet
+    // Qwen4: the MTP block costs ~0.4 GB and, with experts read from disk, does not pay off; load it only on request.
+    const bool use_mtp = (cfg_.has_mtp && cfg.use_mtp && (cfg_.hc == 0 || cfg.speculate));
     load_stats_.mtp_loaded = use_mtp;
 
     // Group metadata per block layer (group_id = il + 1 for blk.il)
@@ -1594,7 +1597,7 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
             if (auto r = load_t(lw.attn_output, "attn_output.weight"); !r) return r.error();
             if (auto r = load_t(lw.attn_q_norm, "attn_q_norm.weight", !cfg_.rope_norm); !r) return r.error();
             if (auto r = load_t(lw.attn_k_norm, "attn_k_norm.weight", !cfg_.rope_norm); !r) return r.error();
-            if (cfg_.idx_kpool && !is_mtp) {
+            if (cfg_.idx_kpool) {
                 if (auto r = load_t(lw.idx_q, "indexer.q_proj.weight"); !r) return r.error();
                 if (auto r = load_t(lw.idx_k, "indexer.k_proj.weight"); !r) return r.error();
                 if (auto r = load_t(lw.idx_q_norm, "indexer.q_norm.weight"); !r) return r.error();
@@ -1613,6 +1616,16 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
             if (auto r = load_t(lw.nextn_eh_proj, "nextn.eh_proj.weight"); !r) return r.error();
             if (auto r = load_t(lw.nextn_shared_head_norm, "nextn.shared_head_norm.weight", false); !r) return r.error();
             if (auto r = load_t(lw.nextn_shared_head, "nextn.shared_head.weight", false); !r) return r.error();
+            if (cfg_.hc) {
+                if (auto r = load_t(lw.nextn_hc_head_norm, "nextn.hc_head_norm.weight"); !r) return r.error();
+                if (auto r = load_t(lw.nextn_hc_head_down, "nextn.hc_head_down.weight"); !r) return r.error();
+                if (auto r = load_t(lw.nextn_hc_head_up, "nextn.hc_head_up.weight"); !r) return r.error();
+                const uint64_t hcE = uint64_t(cfg_.hc) * cfg_.n_embd;
+                if (lw.nextn_hnorm.cols != hcE || lw.nextn_eh_proj.cols != 2ull * cfg_.n_embd ||
+                    lw.nextn_eh_proj.rows != cfg_.n_embd || lw.nextn_hc_head_down.cols != hcE ||
+                    lw.nextn_hc_head_down.rows != cfg_.hc_low_rank || lw.nextn_hc_head_up.rows != hcE)
+                    return fail("qwen4exp: unexpected MTP shapes");
+            }
         }
 
         if (pinned_layer_dst[il].second != 0) {
@@ -1651,7 +1664,7 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
         if (auto r = load_mtp_head(cfg.mtp_head); !r) return r.error();
         mtp_prenorm_ = cfg.mtp_head_prenorm;
     }
-    mtp_seed_h_.assign(cfg_.n_embd, 0.0f);
+    mtp_seed_h_.assign(mtp_hd(), 0.0f);
     {
         bool need_q80 = false, any_bf16 = false;
         auto q80 = [&](const Qwen35TensorRef& r) {
@@ -1687,7 +1700,7 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
     ffn_buf_.resize(cfg_.n_ff);
     logits_buf_.resize(cfg_.vocab_size);
     last_h_.resize(cfg_.n_embd);
-    mtp_h_.resize(cfg_.n_embd);
+    mtp_h_.resize(mtp_hd());
     mtp_e_.resize(cfg_.n_embd);
     mtp_concat_.resize(static_cast<size_t>(cfg_.n_embd) * 2);
 
@@ -1869,6 +1882,28 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
                 return fail("Failed reading the Qwen4 output mixer");
             r->ptr = hc_store_.back().data();
         }
+        // Unpacked K-quant down/inject mixers (the Q5_K MTP block: 260 rows): Q8_0 RowPanel8 private copies.
+        for (auto& lw : layers_)
+            for (Qwen35TensorRef* r : {&lw.hc_attn_down_inject, &lw.hc_ffn_down_inject}) {
+                if (r->bytes == 0 || !is_kquant(r->type) || r->pack_type != P_IDENTITY) continue;
+                const size_t cols = static_cast<size_t>(r->cols), rows = static_cast<size_t>(r->rows);
+                std::vector<uint8_t> raw(static_cast<size_t>(r->bytes));
+                if (!read_packed(r->packed_off, raw.data(), raw.size())) return fail("Failed reading an hc mixer");
+                const size_t src_rb = raw.size() / rows, q8_rb = cols / 32 * sizeof(BlockQ8_0);
+                std::vector<float> f(cols);
+                std::vector<uint8_t> q8(rows * q8_rb);
+                for (size_t i = 0; i < rows; ++i) {
+                    dequantize_row_kq_ref(raw.data() + i * src_rb, f.data(), cols, r->type);
+                    quantize_row_q8_0_ref(f.data(), reinterpret_cast<BlockQ8_0*>(q8.data() + i * q8_rb), cols);
+                }
+                hc_store_.emplace_back(rowpanel8_packed_bytes(GGMLType::Q8_0, cols, rows));
+                pack_rowpanel8(q8.data(), hc_store_.back().data(), cols, rows, GGMLType::Q8_0);
+                r->type = GGMLType::Q8_0;
+                r->pack_type = P_ROWPANEL8;
+                r->bytes = hc_store_.back().size();
+                r->ptr = hc_store_.back().data();
+                r->owned = true;
+            }
         if (cfg_.ple_layer >= 0) {
             const Qwen35TensorRef& cw = layers_[cfg_.ple_layer].ple_conv1d;
             std::vector<uint8_t> raw(static_cast<size_t>(cw.bytes)), un(static_cast<size_t>(cw.cols * cw.rows * 2));
@@ -1903,7 +1938,7 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
 void Qwen35Model::rebind_layer_pointers(uint32_t il, const uint8_t* group_base, uint64_t group_off) {
     auto& lw = layers_[il];
     auto bind = [&](Qwen35TensorRef& r) {
-        if (r.bytes > 0) r.ptr = group_base + (r.packed_off - group_off);
+        if (r.bytes > 0 && !r.owned) r.ptr = group_base + (r.packed_off - group_off);
     };
     bind(lw.attn_norm); bind(lw.post_attention_norm);
     bind(lw.ffn_gate);  bind(lw.ffn_up); bind(lw.ffn_down);
@@ -1919,6 +1954,7 @@ void Qwen35Model::rebind_layer_pointers(uint32_t il, const uint8_t* group_base, 
     }
     if (lw.is_mtp) {
         bind(lw.nextn_enorm); bind(lw.nextn_hnorm); bind(lw.nextn_eh_proj);
+        bind(lw.nextn_hc_head_norm); bind(lw.nextn_hc_head_down); bind(lw.nextn_hc_head_up);
         bind(lw.nextn_shared_head_norm); bind(lw.nextn_shared_head);
     }
     bind(lw.hc_attn_norm); bind(lw.hc_attn_down_inject); bind(lw.hc_attn_up);
@@ -3603,7 +3639,20 @@ Result<void> Qwen35Model::run_ple(uint32_t il, size_t M) {
 }
 
 // Trunk with hyper-connections (Qwen4): hidden_ holds the embeddings on entry and the final mixed (normed) state on exit.
-Result<void> Qwen35Model::run_trunk_hc(size_t n_tokens, uint32_t pos0, bool prof, uint64_t qpf) {
+void Qwen35Model::ple_commit_prefix(size_t k) {
+    // run_ple left [old history ; the normed rows of every token] in ple_pad_ (single sequence).
+    const size_t E = cfg_.n_embd, HE = size_t(cfg_.hc) * E, NP = cfg_.ple_ngram - 1;
+    const size_t hist = (cfg_.ple_conv_kernel - 1) * cfg_.ple_ngram;
+    const int32_t lr = recr_slot(static_cast<uint32_t>(cfg_.ple_layer));
+    if (lr < 0 || k == 0 || !cur_tokens_ || ple_pad_.size() < (hist + k) * HE) return;
+    float* st = recr_conv_ + static_cast<size_t>(lr) * recr_conv_layer_elems_ + ple_state_off_;
+    std::memcpy(st, ple_pad_.data() + k * HE, hist * HE * sizeof(float));
+    float* prev = st + hist * HE;
+    std::vector<float> old(prev, prev + NP);
+    for (size_t j = 0; j < NP; ++j) prev[j] = (j < k) ? static_cast<float>(cur_tokens_[k - 1 - j] + 1) : old[j - k];
+}
+
+Result<void> Qwen35Model::run_trunk_hc(size_t n_tokens, uint32_t pos0, bool deferred, bool prof, uint64_t qpf) {
     const size_t E = cfg_.n_embd, H = cfg_.hc, M = n_tokens;
     hc_res_.resize(M * H * E);
     for (size_t t = 0; t < M; ++t)
@@ -3626,7 +3675,15 @@ Result<void> Qwen35Model::run_trunk_hc(size_t n_tokens, uint32_t pos0, bool prof
         hc_mix(M, L.hc_attn_norm, L.hc_attn_down_inject, L.hc_attn_up, true);
         std::fill(hidden_.begin(), hidden_.begin() + M * E, 0.0f);
         if (L.is_recr) {
-            run_gdn_layer(il, M, false, nullptr, nullptr, nullptr, nullptr);
+            if (deferred) {
+                const size_t lr = static_cast<size_t>(recr_slot(il));
+                run_gdn_layer(il, M, true, nullptr,
+                              replay_qkv_.data() + lr * M * cfg_.ssm_conv_channels,
+                              replay_g_.data()   + lr * M * cfg_.ssm_dt_rank,
+                              replay_beta_.data()+ lr * M * cfg_.ssm_dt_rank);
+            } else {
+                run_gdn_layer(il, M, false, nullptr, nullptr, nullptr, nullptr);
+            }
             if (prof) timing_.decode_gdn_ms += qpc_now_ms(qpf) - ta0;
         } else {
             run_full_attn_layer(il, M, pos0, false);
@@ -3662,10 +3719,7 @@ void Qwen35Model::native_loop_norm(size_t n_tokens) {
 // Runs the trunk (all non-MTP layers) over hidden_[n_tokens, E], including the looped-depth schedule.
 // deferred = speculative verify: DeltaNet layers write S_work and record replay inputs per state slot.
 Result<void> Qwen35Model::run_trunk(size_t n_tokens, uint32_t pos0, bool deferred, bool prof, uint64_t qpf) {
-    if (cfg_.hc > 0) {
-        if (deferred) return fail("speculative verification is not available for hyper-connection models");
-        return run_trunk_hc(n_tokens, pos0, prof, qpf);
-    }
+    if (cfg_.hc > 0) return run_trunk_hc(n_tokens, pos0, deferred, prof, qpf);
     const size_t E = cfg_.n_embd;
     auto run_layer = [&](uint32_t il) -> Result<void> {
         if (il + 2 < cfg_.n_layer && !cfg_.moe) prefetch_mapped_layer(il + 2);
@@ -4006,7 +4060,12 @@ Result<void> Qwen35Model::eval_tokens(const int32_t* tokens, size_t n_tokens, ui
     if (auto r = run_trunk(n_tokens, pos0, false, prof, qpf); !r) return r;
 
     // Final output_norm across all tokens if capture_h is requested (needed for MTP catch-up!), else final token only
-    if (capture_h) {
+    if (cfg_.hc > 0) { // MTP reads the residual streams before the head mix; hidden_ is already the head output
+        const size_t HD = mtp_hd();
+        if (capture_h) capture_h->assign(hc_res_.begin(), hc_res_.begin() + static_cast<ptrdiff_t>(n_tokens * HD));
+        std::memcpy(last_h_.data(), hidden_.data() + (n_tokens - 1) * E, E * sizeof(float));
+        std::memcpy(mtp_seed_h_.data(), hc_res_.data() + (n_tokens - 1) * HD, HD * sizeof(float));
+    } else if (capture_h) {
         capture_h->resize(n_tokens * E);
         final_norm(hidden_.data(), capture_h->data(), n_tokens);
         std::memcpy(last_h_.data(), capture_h->data() + (n_tokens - 1) * E, E * sizeof(float));
@@ -4014,7 +4073,7 @@ Result<void> Qwen35Model::eval_tokens(const int32_t* tokens, size_t n_tokens, ui
     } else if (compute_logits) {
         final_norm(hidden_.data() + (n_tokens - 1) * E, last_h_.data(), 1);
     }
-    if (capture_h || compute_logits) {
+    if ((capture_h || compute_logits) && cfg_.hc == 0) {
         std::memcpy(mtp_seed_h_.data(), mtp_prenorm_ ? hidden_.data() + (n_tokens - 1) * E : last_h_.data(), E * sizeof(float));
     }
 
@@ -4386,12 +4445,12 @@ Result<void> Qwen35Model::verify_draft_tokens(const int32_t* tokens, size_t n_to
         }
     }
 
+    cur_tokens_ = tokens;
     if (auto r = run_trunk(n_tokens, pos0, true, false, 0); !r) return r;
 
     // Normalize all n_tokens final hidden states & compare argmax predictions for 0..n_tokens-1
     std::vector<float> h_all(n_tokens * E);
-    rmsnorm_batch_f32(pool_, hidden_.data(), reinterpret_cast<const float*>(output_norm_.ptr),
-                      h_all.data(), n_tokens, E, cfg_.rms_eps);
+    final_norm(hidden_.data(), h_all.data(), n_tokens);
 
     // Batched LM head across all n_tokens rows once (n_tokens <= 6 fits 4x3 GEMM tile!)
     std::vector<float> logits_all(n_tokens * cfg_.vocab_size);
@@ -4423,6 +4482,7 @@ Result<void> Qwen35Model::verify_draft_tokens(const int32_t* tokens, size_t n_to
     } else {
         if (!replay_conv_backup_.empty()) std::memcpy(recr_conv_, replay_conv_backup_.data(), replay_conv_backup_.size() * sizeof(float));
         const size_t K_acc = out_accepted;
+        if (cfg_.ple_layer >= 0) ple_commit_prefix(K_acc); // the PLE history rides in the restored conv slot
         const float q_scale = 1.0f / std::sqrt(static_cast<float>(S));
 
         std::vector<std::pair<uint32_t, int32_t>> slots; // (layer, DeltaNet state slot) incl. looped passes
@@ -4478,10 +4538,11 @@ Result<void> Qwen35Model::verify_draft_tokens(const int32_t* tokens, size_t n_to
 
     std::memcpy(last_h_.data(), h_all.data() + (out_accepted - 1) * E, E * sizeof(float));
     std::memcpy(logits_buf_.data(), logits_all.data() + (out_accepted - 1) * cfg_.vocab_size, cfg_.vocab_size * sizeof(float));
-    const std::vector<float>& h_mtp = mtp_prenorm_ ? hidden_ : h_all; // pre- or post-output-norm rows
-    std::memcpy(mtp_seed_h_.data(), h_mtp.data() + (out_accepted - 1) * E, E * sizeof(float));
+    const std::vector<float>& h_mtp = cfg_.hc ? hc_res_ : (mtp_prenorm_ ? hidden_ : h_all); // the rows MTP reads
+    const size_t HD = mtp_hd();
+    std::memcpy(mtp_seed_h_.data(), h_mtp.data() + (out_accepted - 1) * HD, HD * sizeof(float));
     if (out_h_accepted) {
-        out_h_accepted->assign(h_mtp.begin(), h_mtp.begin() + static_cast<ptrdiff_t>(out_accepted * E));
+        out_h_accepted->assign(h_mtp.begin(), h_mtp.begin() + static_cast<ptrdiff_t>(out_accepted * HD));
     }
     return {};
 }
@@ -4503,6 +4564,44 @@ Result<void> Qwen35Model::mtp_catchup_and_step(const int32_t* tokens, const floa
 
     std::vector<float> e_all(n_rows * E);
     if (auto r = lookup_embeddings(tokens, n_rows, e_all.data()); !r) return r.error();
+
+    if (cfg_.hc > 0) {
+        // Qwen4: hnorm over all hc streams, [enorm(e) | stream] -> eh_proj per stream, then one hc block and the
+        // MTP's own head mix. h_ptr rows are hc * n_embd wide.
+        const size_t Hs = cfg_.hc, HE = Hs * E;
+        std::vector<float> cat(n_rows * Hs * 2 * E), en(E), hn(HE);
+        for (size_t t = 0; t < n_rows; ++t) {
+            rmsnorm_f32_avx2(e_all.data() + t * E, reinterpret_cast<const float*>(L.nextn_enorm.ptr), en.data(), E, cfg_.rms_eps);
+            rmsnorm_f32_avx2(h_ptr + t * HE, reinterpret_cast<const float*>(L.nextn_hnorm.ptr), hn.data(), HE, cfg_.rms_eps);
+            for (size_t s = 0; s < Hs; ++s) {
+                float* row = cat.data() + (t * Hs + s) * 2 * E;
+                std::memcpy(row, en.data(), E * sizeof(float));
+                std::memcpy(row + E, hn.data() + s * E, E * sizeof(float));
+            }
+        }
+        hc_res_.resize(n_rows * HE);
+        prepare_act_kq(act_mode_, pool_, cat.data(), q8_act_, n_rows * Hs, 2 * E, false, cfg_.hdmd_block_size, nullptr);
+        matmul_qweight(jit_, pool_, L.nextn_eh_proj, q8_act_, hc_res_.data());
+        hidden_.resize((std::max)(hidden_.size(), n_rows * E));
+        residual_.resize((std::max)(residual_.size(), n_rows * E));
+        struct PreNormed { bool& f; PreNormed(bool& x) : f(x) { f = true; } ~PreNormed() { f = false; } } pre_on{pre_normed_};
+        hc_mix(n_rows, L.hc_attn_norm, L.hc_attn_down_inject, L.hc_attn_up, true);
+        std::fill(hidden_.begin(), hidden_.begin() + n_rows * E, 0.0f);
+        if (!produce_logits) {
+            run_full_attn_layer(il, n_rows, start_pos, true);
+            return {};
+        }
+        run_full_attn_layer(il, n_rows, start_pos, false);
+        hc_combine(n_rows);
+        hc_mix(n_rows, L.hc_ffn_norm, L.hc_ffn_down_inject, L.hc_ffn_up, true);
+        std::fill(hidden_.begin(), hidden_.begin() + n_rows * E, 0.0f);
+        if (auto fr = run_ffn_layer(il, n_rows); !fr) return fr.error();
+        hc_combine(n_rows);
+        std::memcpy(mtp_h_.data(), hc_res_.data() + (n_rows - 1) * HE, HE * sizeof(float)); // seeds the next draft
+        hc_mix(n_rows, L.nextn_hc_head_norm, L.nextn_hc_head_down, L.nextn_hc_head_up, false);
+        run_lm_head(output_w_, norm_buf_.data() + (n_rows - 1) * E, logits_buf_.data());
+        return {};
+    }
 
     // 1. Apply nextn.enorm & nextn.hnorm -> concat [e_norm, h_norm] -> nextn.eh_proj
     std::vector<float> concat_all(n_rows * 2 * E);
@@ -4816,7 +4915,7 @@ Result<void> Qwen35Model::decode_batch(const std::vector<size_t>& seqs, const st
     cur_lada_ = nullptr;
     cur_tokens_ = tokens.data();
     if (cfg_.hc > 0) {
-        if (auto r = run_trunk_hc(N, 0, false, 0); !r) return r.error();
+        if (auto r = run_trunk_hc(N, 0, false, false, 0); !r) return r.error();
     } else
     for (uint32_t p = 0; p < cfg_.n_loops; ++p) {
         cur_pass_ = p;
@@ -4904,7 +5003,6 @@ Result<Qwen35GenStats> Qwen35Model::generate(const std::vector<int32_t>& prompt_
     SamplerParams sp = sampling;
     prepare_sampling(sp);
     if (sp.grammar) speculate = false; // the grammar state advances one sampled token at a time
-    if (cfg_.hc > 0) speculate = false; // no deferred-commit verify for hyper-connection models yet
     Sampler sampler(sp);
     active_sampler_ = sp.plain_greedy() ? nullptr : &sampler;
     struct ResetSampler { Sampler*& p; ~ResetSampler() { p = nullptr; } } reset_sampler{active_sampler_};
@@ -4959,7 +5057,7 @@ Result<Qwen35GenStats> Qwen35Model::generate(const std::vector<int32_t>& prompt_
     if (use_mtp_spec && prompt_ids.size() >= 2) {
         const size_t n_pre = prompt_ids.size() - 1;
         mtp_pending_toks.assign(prompt_ids.begin() + 1, prompt_ids.end());
-        mtp_pending_hs.assign(prompt_hs.begin(), prompt_hs.begin() + static_cast<ptrdiff_t>(n_pre * E));
+        mtp_pending_hs.assign(prompt_hs.begin(), prompt_hs.begin() + static_cast<ptrdiff_t>(n_pre * mtp_hd()));
         mtp_kv_pos_ = 0;
     }
 
@@ -5103,8 +5201,8 @@ Result<Qwen35GenStats> Qwen35Model::generate(const std::vector<int32_t>& prompt_
             for (size_t k = 0; k + 1 < accepted; ++k) {
                 mtp_pending_toks.push_back(preds[k]);
                 mtp_pending_hs.insert(mtp_pending_hs.end(),
-                                      acc_hs.begin() + static_cast<ptrdiff_t>(k * E),
-                                      acc_hs.begin() + static_cast<ptrdiff_t>((k + 1) * E));
+                                      acc_hs.begin() + static_cast<ptrdiff_t>(k * mtp_hd()),
+                                      acc_hs.begin() + static_cast<ptrdiff_t>((k + 1) * mtp_hd()));
             }
         }
 

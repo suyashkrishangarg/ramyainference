@@ -452,6 +452,7 @@ int cmd_run(int argc, char** argv) {
         rcfg.max_isa = max_isa;
         rcfg.mem_mode = mem_mode;
         rcfg.use_mtp = use_mtp;
+        rcfg.speculate = speculate;
         rcfg.mtp_draft_steps = mtp_steps;
         g_loop_cli.apply(rcfg);
         rcfg.moe_cache_mb = moe_cache_mb;
@@ -598,6 +599,7 @@ int run_qwen35_bench(const std::wstring& wpath, int n_prompt, int n_gen, int rep
     rcfg.max_isa = max_isa;
     rcfg.mem_mode = mem_mode;
     rcfg.use_mtp = use_mtp;
+    rcfg.speculate = use_mtp;
     rcfg.moe_cache_mb = moe_cache_mb;
     rcfg.moe_cache_slots = moe_cache_slots;
     rcfg.moe_spec_prefetch = moe_spec;
