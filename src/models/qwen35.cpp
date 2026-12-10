@@ -674,6 +674,10 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
     const uint32_t n_nextn  = static_cast<uint32_t>(gf.get_u64(ak("nextn_predict_layers")).value_or(0));
     cfg_.has_mtp            = (n_nextn > 0 && cfg_.n_layer_all > n_nextn);
     cfg_.n_layer            = cfg_.has_mtp ? (cfg_.n_layer_all - n_nextn) : cfg_.n_layer_all;
+    // GGUF conversions usually drop the MTP layer that the original checkpoint has; --mtp-head (the checkpoint's
+    // mtp.* tensors, see `ramyainfer pull`) adds it back as one extra layer that lives only in RAM.
+    synth_mtp_ = (!cfg_.has_mtp && !cfg.mtp_head.empty());
+    if (synth_mtp_) { cfg_.has_mtp = true; cfg_.n_layer_all = cfg_.n_layer + 1; }
     cfg_.n_embd             = static_cast<uint32_t>(gf.get_u64(ak("embedding_length")).value_or(5120));
     cfg_.n_ff               = static_cast<uint32_t>(gf.get_u64(ak("feed_forward_length")).value_or(17408));
     if (cfg_.moe && cfg_.n_ff_exp == 0 && cfg_.n_expert_used > 0) {
@@ -876,7 +880,7 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
                 break;
             }
         }
-        if (layer_groups_[il].bytes == 0 && (il < cfg_.n_layer || use_mtp)) {
+        if (layer_groups_[il].bytes == 0 && (il < cfg_.n_layer || (use_mtp && !synth_mtp_))) {
             return fail("Missing layer group in .packed for blk." + std::to_string(il));
         }
     }
@@ -1259,7 +1263,9 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
     std::vector<uint32_t> pinned_layer_ids;
     uint64_t pinned_layer_bytes = 0;
     bool mtp_pinned = false;
-    if (use_mtp) {
+    if (use_mtp && synth_mtp_) {
+        mtp_pinned = true; // nothing to read from the file
+    } else if (use_mtp) {
         const uint32_t mtp_il = cfg_.n_layer;
         if (cfg.mem_mode == Qwen35MemMode::RamOnly ||
             pinned_layer_bytes + layer_groups_[mtp_il].aligned_bytes <= layer_pin_budget) {
@@ -1496,6 +1502,7 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
         auto& lw = layers_[il];
         lw.is_mtp = is_mtp;
         lw.is_recr = !is_mtp && (((il + 1) % cfg_.full_attn_interval) != 0);
+        if (is_mtp && synth_mtp_) continue; // filled by load_mtp_head
 
         const std::string pfx = "blk." + std::to_string(il) + ".";
         auto load_t = [&](Qwen35TensorRef& dst, const char* suf, bool req = true) -> Result<void> {
@@ -4323,7 +4330,9 @@ Result<void> Qwen35Model::load_mtp_head(const std::wstring& path) {
 
     // Zero-centered ("delta") norm detection on the probe norms.
     bool fold = false;
-    for (const char* leaf : {"layers.0.input_layernorm.weight", "layers.0.self_attn.q_norm.weight", "norm.weight"}) {
+    // (Official Qwen3.5 heads: only the pre-fc norms are clearly negative, the others happen to stay positive.)
+    for (const char* leaf : {"layers.0.input_layernorm.weight", "layers.0.self_attn.q_norm.weight", "norm.weight",
+                             "pre_fc_norm_embedding.weight", "pre_fc_norm_hidden.weight"}) {
         std::vector<float> v;
         const uint64_t n = std::string_view(leaf).find("q_norm") != std::string_view::npos ? D : E;
         if (auto r = read_f32(leaf, {n}, v); !r) return r;
@@ -4856,7 +4865,9 @@ Result<size_t> Qwen35Model::prefill_prompt(const std::vector<int32_t>& prompt_id
     pc_snaps_.clear();
     const bool pc_on = !use_mtp_spec && pc_usable(prompt_ids);
     if (pc_on) pc_try_load(prompt_ids, reusable_prefix(prompt_ids));
-    if (state_tokens_valid_ && !use_mtp_spec) {
+    // With MTP drafting the reused prefix keeps the draft head's own cache rows too (see generate); rows the head
+    // never filled only lower its acceptance, never the output (every draft is verified).
+    if (state_tokens_valid_) {
         size_t common = 0;
         const size_t lim = (std::min)(state_tokens_.size(), prompt_ids.size() - 1);
         while (common < lim && state_tokens_[common] == prompt_ids[common]) ++common;
@@ -4883,7 +4894,7 @@ Result<size_t> Qwen35Model::prefill_prompt(const std::vector<int32_t>& prompt_id
     // Where to checkpoint this prompt: before its last <|im_start|> (the reply header). Chat templates re-render
     // the previous reply differently, so the next turn's prompt only matches the cache up to there.
     size_t ckpt_at = 0;
-    if (recr_on_cpu() && !use_mtp_spec) {
+    if (recr_on_cpu()) {
         for (size_t i = prompt_ids.size(); i-- > reuse + 1;)
             if (prompt_ids[i] == tokenizer_.im_start_id()) { ckpt_at = i; break; }
     }
@@ -5272,12 +5283,13 @@ Result<Qwen35GenStats> Qwen35Model::generate(const std::vector<int32_t>& prompt_
     st.ttft_ms = st.prefill_ms;
     if (st.prefill_ms > 0.0) st.prefill_tps = (prompt_ids.size() * 1000.0) / st.prefill_ms;
 
-    // Seed MTP pending catch-up pairs: for p = 0 .. T-2, cell[p] = (x_{p+1}, h[p])
+    // Seed MTP pending catch-up pairs: for p = R .. T-2, cell[p] = (x_{p+1}, h[p]), R = reused prompt tokens
+    // (prompt_hs holds the states of the tokens evaluated now, R .. T-1; the head's rows before R are kept).
     if (use_mtp_spec && prompt_ids.size() >= 2) {
-        const size_t n_pre = prompt_ids.size() - 1;
-        mtp_pending_toks.assign(prompt_ids.begin() + 1, prompt_ids.end());
-        mtp_pending_hs.assign(prompt_hs.begin(), prompt_hs.begin() + static_cast<ptrdiff_t>(n_pre * mtp_hd()));
-        mtp_kv_pos_ = 0;
+        const size_t R = st.reused_prompt_tokens, n_pre = prompt_ids.size() - 1;
+        mtp_pending_toks.assign(prompt_ids.begin() + static_cast<ptrdiff_t>(R + 1), prompt_ids.end());
+        mtp_pending_hs.assign(prompt_hs.begin(), prompt_hs.begin() + static_cast<ptrdiff_t>((n_pre - R) * mtp_hd()));
+        mtp_kv_pos_ = static_cast<uint32_t>(R);
     }
 
     std::vector<int32_t> generated;

@@ -113,8 +113,19 @@ public:
         for (const std::string& l : o.loras) rc.loras.push_back(parse_lora_arg(l));
         if (!o.prompt_cache.empty()) rc.prompt_cache_dir = std::filesystem::path(std::u8string(o.prompt_cache.begin(), o.prompt_cache.end())).wstring();
         rc.prompt_cache_mb = o.prompt_cache_mb;
-        if (auto r = model_.load(o.model_path, rc); !r) return r.error();
+        const std::wstring head = pick_mtp_head(o, arch);
+        rc.mtp_head = head;
+        auto lr = model_.load(o.model_path, rc);
+        if (!lr && !head.empty() && o.mtp_head == "auto") { // a head that does not fit: carry on without it
+            rc.mtp_head.clear();
+            lr = model_.load(o.model_path, rc);
+        }
+        if (!lr) return lr.error();
         speculate_ = o.speculate;
+        if (!rc.mtp_head.empty() && model_.load_stats().mtp_loaded && !model_.cuda_active()) {
+            speculate_ = true;
+            mtp_path_ = rc.mtp_head;
+        }
         stash_budget_ = static_cast<uint64_t>(o.cache_ram_mb) << 20;
         find_mmproj(o);
         if (auto r = load_draft(o, arch, rc); !r) return r.error();
@@ -130,6 +141,7 @@ public:
                       narrow_name(o.model_path).c_str(), arch.c_str(), o.max_context, model_.load_stats().load_ms / 1000.0);
         desc_ = buf;
         if (draft_) desc_ += ", draft model " + narrow_name(draft_path_);
+        if (!mtp_path_.empty()) desc_ += ", draft head " + narrow_name(mtp_path_);
         if (!mmproj_path_.empty()) desc_ += ", sees images (" + narrow_name(mmproj_path_) + ")";
         return {};
     }
@@ -181,6 +193,39 @@ public:
     }
 
 private:
+    // The model's own multi-token-prediction head (from the original checkpoint), measured on Qwen3.5 Q4_K_M with
+    // identical output: 4B 13.3 -> 21.4 t/s (code) / 13.9 -> 20.5 (prose), 9B 6.8 -> 12.6 (code). 2B and 0.8B gain
+    // nothing, so "auto" starts at 4B; on 9B the 0.8B draft model is faster still for code, so it wins when present.
+    std::wstring pick_mtp_head(const EngineOptions& o, const std::string& arch) const {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        if (o.mtp_head == "off" || o.mtp_head.empty()) return {};
+        if (o.mtp_head != "auto") return fs::path(std::u8string(o.mtp_head.begin(), o.mtp_head.end())).wstring();
+        if (arch != "qwen35") return {};
+        const fs::path mp(o.model_path);
+        const std::string base = model_base_name(mp.stem().string());
+        if (base.rfind("Qwen3.5-", 0) != 0) return {};
+        const double billions = std::atof(base.c_str() + 8);
+        if (billions < 4.0 || base.find('B') == std::string::npos) return {};
+        const fs::path head = mp.parent_path() / (base + ".mtp.safetensors");
+        if (!fs::exists(head, ec)) return {};
+        if (o.draft != "auto" && o.draft != "off" && !o.draft.empty()) return {}; // an explicit draft model wins
+        // A helper model (the one "auto" drafting would pick) beats the head: Qwen3.5-4B Q4_K_M, 13.0-14.1 t/s
+        // alone -> 23.7 code / 12.8 prose with the head, 25.9 / 15.4 with the 0.8B helper. The head is for those
+        // who do not have the helper.
+        if (o.draft == "auto") {
+            const uint64_t main_bytes = fs::file_size(mp, ec);
+            for (const auto& de : fs::directory_iterator(mp.parent_path(), ec)) {
+                const std::wstring name = de.path().filename().wstring();
+                if (de.path().extension() != L".packed" || !name.starts_with(L"Qwen3.5-") || fs::equivalent(de.path(), mp, ec)) continue;
+                const uint64_t b = de.file_size(ec);
+                if (!ec && b > 0 && b * 5 <= main_bytes && available_ram_bytes() >= b + (1ull << 30)) return {};
+            }
+        }
+        if (available_ram_bytes() < fs::file_size(head, ec) + (1ull << 30)) return {};
+        return head.wstring();
+    }
+
     // Speculative decoding with a small model of the same family. It pays off when the main model is much
     // slower than the draft: measured on Qwen3.5 (0.8B Q4_K_M drafting), 9B Q4_K_M 7.6 -> 11.8 t/s, 4B 13.5 ->
     // 15.3, but 2B Q8_0 22.8 -> 18.4. Models with an MTP head (Bonsai) draft better on their own, and MoE models
@@ -292,7 +337,7 @@ private:
 
 public:
     bool enable_parallel(size_t n, std::function<void()> wake) override {
-        if (n < 2 || !model_.can_batch() || draft_) return false;
+        if (n < 2 || !model_.can_batch() || draft_ || !mtp_path_.empty()) return false;
         par_n_ = n;
         wake_ = std::move(wake);
         slots_.assign(n, Slot{});
@@ -635,6 +680,7 @@ private:
     std::vector<std::pair<uint64_t, VisionImage>> image_cache_;
     std::unique_ptr<Qwen35Model> draft_; // destroyed before model_, which only holds a pointer to it
     std::wstring draft_path_;
+    std::wstring mtp_path_; // draft head in use (see pick_mtp_head)
     std::vector<Stashed> stash_;
     uint64_t stash_bytes_ = 0, stash_budget_ = 0;
     bool speculate_ = false;

@@ -265,6 +265,7 @@ several give a numbered list.
 | `--ctx <tokens>` | 4096 | conversation memory; older turns are dropped when it is full |
 | `-t <threads>`, `--gpu auto\|cuda\|vk\|off`, `--speculate` | auto | same as `run` |
 | `--draft auto\|off\|<model>` | `auto` | a small helper model that makes big ones answer faster, see [Faster answers from big models](#faster-answers-from-big-models) |
+| `--mtp-head auto\|off\|<file>` | `auto` | the model's own draft head (Qwen3.5 4B+, when no helper model is there), same section |
 | `--mmproj auto\|off\|<file>` | `auto` | vision file for pictures. `auto` looks next to the model and in `models/vision/` for an `mmproj*.gguf` whose name contains the model's name without its quantization (`Qwen3.5-4B` for `Qwen3.5-4B-Q4_K_M.gguf`) |
 | `--cache-type bf16\|q8_0\|q4_0` | `bf16` | how the conversation memory is stored; `q8_0` / `q4_0` use about half / a third of the memory, see [Longer conversations in less memory](#longer-conversations-in-less-memory) |
 | `--lora <file>[:scale]` | none | add a LoRA adapter (a small add-on file that changes the model's style or skills), see [LoRA adapters](#lora-adapters). Repeat for several |
@@ -293,6 +294,23 @@ with the Q4_K_M helper (the Q8_0 one is too big a share of it, so `auto` skips t
 helper costs more than it saves. Bonsai has its own built-in helper (`--speculate`), and MoE models such as
 Qwen3.6-35B-A3B are left as they are. The helper uses 0.5–0.8 GB of RAM and is only loaded when at least 1 GB stays
 free. `--draft off` turns it off; `--draft <file>` picks one.
+
+**No helper? The model's own draft head.** Qwen3.5 models were trained with a small extra layer that guesses the
+next word (an "MTP head"). GGUF files leave it out, so `ramyainfer pull` fetches just that part (241 MB for 4B,
+487 MB for 9B) from the original Qwen checkpoint into `models\Qwen3.5-4B.mtp.safetensors` for Qwen3.5 models of 4B
+and more. For a model you already have, run `ramyainfer pull-mtp models\Qwen3.5-4B-Q4_K_M.packed` (`pull --no-mtp`
+skips it). `chat`, `web` and `serve` then use it on their own, and the startup line says "draft head ...". The answer is
+again exactly the same. The helper model is faster where you have both, so the head is used only when there is no
+helper:
+
+| Qwen3.5 Q4_K_M | Nothing | Draft head | 0.8B helper |
+| :--- | :--- | :--- | :--- |
+| 4B, code | 14.1 t/s | 23.7 t/s (1.7x) | 25.9 t/s (1.8x) |
+| 4B, explanations | 13.0 t/s | 12.8 t/s (1.0x) | 15.4 t/s (1.2x) |
+| 9B, code | 1x | 1.86x | 2.3x |
+| 9B, explanations | 1x | 1.1x | |
+
+`--mtp-head off` turns it off; `--mtp-head <file>` picks one. With `serve --parallel 2` or more it is not used.
 
 ### Longer conversations in less memory
 

@@ -827,6 +827,59 @@ std::vector<uint8_t> picture(uint8_t cr, uint8_t cg, uint8_t cb) {
     return px;
 }
 
+// The official Qwen3.5 MTP head (fetched by `pull` / `pull-mtp`, absent from GGUF files) drafts for a model that has
+// none of its own: output identical to plain decoding, follow-up turns reuse the cache, sampling too.
+void test_mtp_head() {
+    const wchar_t* tpath = model_file(L"Qwen3.5-0.8B-Q8_0.packed");
+    const std::wstring hpath = std::filesystem::path(tpath).replace_filename(L"Qwen3.5-0.8B.mtp.safetensors").wstring();
+    if (!std::filesystem::exists(tpath) || !std::filesystem::exists(hpath)) {
+        std::printf("[9b] SKIP: Qwen3.5-0.8B-Q8_0.packed and Qwen3.5-0.8B.mtp.safetensors (ramyainfer pull-mtp) needed\n");
+        return;
+    }
+    std::printf("[9b] official MTP draft head: identical output, follow-up turns, sampling...\n");
+    Qwen35RunConfig cfg;
+    cfg.max_context = 1024;
+    cfg.gpu_mode = vk::GpuMode::Off;
+    cfg.mtp_head = hpath;
+    Qwen35Model m;
+    auto lr = m.load(tpath, cfg);
+    CHECK(lr.has_value(), lr ? "" : lr.error().message.c_str());
+    CHECK(m.load_stats().mtp_loaded, "the head was not loaded");
+    const std::string q1 = "<|im_start|>user\nWrite a Python function that reverses a string.<|im_end|>\n"
+                           "<|im_start|>assistant\n<think>\n\n</think>\n\n";
+    auto gen = [&](const std::vector<int32_t>& ids, const SamplerParams& sp, bool spec, Qwen35GenStats* st = nullptr) {
+        std::vector<int32_t> out;
+        auto r = m.generate(ids, 64, spec, sp, [&](int32_t t) { out.push_back(t); });
+        CHECK(r.has_value(), "generate");
+        if (st) *st = *r;
+        return out;
+    };
+    for (int variant = 0; variant < 2; ++variant) {
+        SamplerParams sp;
+        if (variant == 1) { sp.temperature = 0.8f; sp.seed = 5; }
+        const auto turn1 = m.tokenizer().encode(q1, true);
+        m.reset_state();
+        const auto ref1 = gen(turn1, sp, false);
+        const auto hist = m.tokenizer().encode(q1.substr(0, q1.size() - 19) + m.tokenizer().decode(ref1) +
+                                               "<|im_end|>\n<|im_start|>user\nNow in C.<|im_end|>\n"
+                                               "<|im_start|>assistant\n<think>\n\n</think>\n\n", true);
+        m.reset_state();
+        const auto ref2 = gen(hist, sp, false);
+        m.reset_state();
+        Qwen35GenStats s1{}, s2{};
+        const auto got1 = gen(turn1, sp, true, &s1);
+        const auto got2 = gen(hist, sp, true, &s2);
+        CHECK(got1 == ref1, "the MTP head changed the first reply");
+        CHECK(got2 == ref2, "the MTP head changed the follow-up reply");
+        CHECK(s1.spec_drafted > 0 && s1.spec_accepted > 0, "the MTP head was not used");
+        CHECK(s2.reused_prompt_tokens > 0, "the follow-up did not reuse the cache");
+        std::printf("    variant %d: identical (%zu + %zu tokens), accepted %llu of %llu drafts, follow-up reused %zu\n",
+                    variant, got1.size(), got2.size(), static_cast<unsigned long long>(s1.spec_accepted + s2.spec_accepted),
+                    static_cast<unsigned long long>(s1.spec_drafted + s2.spec_drafted), s2.reused_prompt_tokens);
+    }
+    std::printf("    PASS\n");
+}
+
 void test_vision() {
     const wchar_t* tpath = model_file(L"Qwen3.5-0.8B-Q8_0.packed");
     const std::wstring vpath = (std::filesystem::path(tpath).parent_path() / L"vision" / L"mmproj-Qwen3.5-0.8B-F16.gguf").wstring();
@@ -977,6 +1030,7 @@ int main() {
     test_model_json();
     test_logprobs();
     test_draft_model();
+    test_mtp_head();
     test_vision();
     test_parallel_decode();
     test_prompt_cache();

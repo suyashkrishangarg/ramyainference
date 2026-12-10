@@ -56,6 +56,10 @@ struct EngineOptions {
     // Draft model for speculative decoding: "auto" (the smallest Qwen3.5 model next to the main one, used only
     // where it pays off: a dense model at least 5x its size), "off", or a model path.
     std::string   draft = "auto";
+    // The model's own draft head (MTP), which GGUF files usually leave out: "auto" uses <base>.mtp.safetensors next
+    // to a Qwen3.5 model of 4B or more (`ramyainfer pull` fetches it) unless a draft model 10x smaller is there;
+    // "off"; or a path.
+    std::string   mtp_head = "auto";
     std::string   cache_type = "bf16"; // KV cache: bf16, q8_0 or q4_0 (all models; GPU-held layers stay 16-bit)
     std::string   prompt_cache;          // folder for the persistent prompt cache (empty = off; Qwen3.5 family)
     uint64_t      prompt_cache_mb = 8192;

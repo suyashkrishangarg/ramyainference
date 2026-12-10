@@ -9,6 +9,7 @@
 #include <iterator>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <iostream>
 #include <map>
@@ -183,6 +184,8 @@ bool have_command(const char* name) {
 
 } // namespace
 
+static bool g_pull_mtp = true; // --no-mtp
+
 namespace {
 
 bool safe_hf_part(const std::string& v, bool allow_slash) {
@@ -225,6 +228,21 @@ bool download(const std::string& url, const fs::path& dest, double expect_bytes,
     fs::rename(part, dest, ec);
     if (ec) { std::fprintf(stderr, "Could not rename %s: %s\n", part.c_str(), ec.message().c_str()); return false; }
     return true;
+}
+
+// Writes bytes [first, last] of `url` (or the whole file when first < 0) to `out`; returns its contents.
+bool http_get(const std::string& url, const fs::path& out, long long first, long long last, std::string& body) {
+    if (!have_command("curl")) return false;
+    std::string cmd = "curl -s -L --fail --retry 5 --retry-delay 3 ";
+    if (first >= 0) cmd += "-r " + std::to_string(first) + "-" + std::to_string(last) + " ";
+    cmd += "-o \"" + path_utf8(out) + "\" \"" + url + "\"";
+    const int rc = std::system(cmd.c_str());
+    std::ifstream f(out, std::ios::binary);
+    body.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    f.close();
+    std::error_code ec;
+    fs::remove(out, ec);
+    return rc == 0 && (first < 0 || body.size() == static_cast<size_t>(last - first + 1));
 }
 
 std::string upper(std::string s) {
@@ -339,11 +357,108 @@ int pull_from_hf(const std::string& spec, bool vision) {
         if (!download(base + pj->name + "?download=true", fs::path("models") / dest, pj->size, dest.c_str()))
             std::fprintf(stderr, "(the model works without it; only image input needs it)\n");
     }
+    if (g_pull_mtp && split_prefix.empty() && mtp_head_eligible(model_base_name(fs::path(file).stem().string())))
+        fetch_mtp_head(model_base_name(fs::path(file).stem().string()));
     std::printf("\nDone: models/%s\nStart chatting with:   ramyainfer chat -m models/%s\n", file.c_str(), file.c_str());
     return 0;
 }
 
 } // namespace
+
+bool mtp_head_eligible(const std::string& base) {
+    if (base.rfind("Qwen3.5-", 0) != 0 || base.size() < 10 || base.back() != 'B') return false;
+    for (size_t i = 8; i + 1 < base.size(); ++i)
+        if (!std::isdigit(static_cast<unsigned char>(base[i])) && base[i] != '.') return false; // dense: Qwen3.5-<n>B
+    return std::atof(base.c_str() + 8) >= 4.0;
+}
+
+bool fetch_mtp_head(const std::string& base) {
+    std::error_code ec;
+    const fs::path dest = fs::path("models") / (base + ".mtp.safetensors");
+    if (fs::exists(dest, ec)) return true;
+    if (!mtp_head_eligible(base) || !safe_hf_part(base, false)) return false;
+    fs::create_directories("models", ec);
+    const std::string url = "https://huggingface.co/Qwen/" + base + "/resolve/main/";
+    const fs::path tmp = fs::path("models") / (base + ".mtp.tmp");
+    std::printf("\nDownloading the model's own draft head from Qwen/%s (only its MTP part, a few hundred MB): it makes\n"
+                "answers faster with exactly the same text (skip with --no-mtp).\n", base.c_str());
+    std::string body;
+    if (!http_get(url + "model.safetensors.index.json", tmp, -1, -1, body)) {
+        std::fprintf(stderr, "Could not read the original checkpoint's index; the model works without the head.\n");
+        return false;
+    }
+    auto idx = parse_json(body);
+    const JsonValue* wm = idx ? idx->get("weight_map") : nullptr;
+    if (!wm || !wm->as_object()) return false;
+    struct T { std::string name, dtype, shape; long long a, b; std::string shard; };
+    std::vector<T> ts;
+    std::map<std::string, std::pair<long long, JsonValue>> heads; // shard -> (data start, header)
+    for (const auto& [name, shard_v] : *wm->as_object()) {
+        if (name.rfind("mtp.", 0) != 0 || !shard_v.as_string()) continue;
+        const std::string shard = *shard_v.as_string();
+        if (!safe_hf_part(shard, false)) return false;
+        if (!heads.count(shard)) {
+            if (!http_get(url + shard, tmp, 0, 7, body)) return false;
+            uint64_t n = 0;
+            std::memcpy(&n, body.data(), 8);
+            if (n == 0 || n > (64ull << 20)) return false;
+            if (!http_get(url + shard, tmp, 8, 8 + static_cast<long long>(n) - 1, body)) return false;
+            auto h = parse_json(body);
+            if (!h) return false;
+            heads[shard] = {8 + static_cast<long long>(n), std::move(*h)};
+        }
+        const JsonValue* ti = heads[shard].second.get(name);
+        const JsonValue* off = ti ? ti->get("data_offsets") : nullptr;
+        const JsonValue* dt = ti ? ti->get("dtype") : nullptr;
+        const JsonValue* sh = ti ? ti->get("shape") : nullptr;
+        if (!off || !off->as_array() || off->as_array()->size() != 2 || !dt || !dt->as_string() || !sh || !sh->as_array()) return false;
+        std::string shape = "[";
+        for (const JsonValue& d : *sh->as_array()) shape += (shape.size() > 1 ? "," : "") + std::to_string(d.as_int().value_or(0));
+        shape += "]";
+        ts.push_back({name, *dt->as_string(), shape, (*off->as_array())[0].as_int().value_or(0),
+                      (*off->as_array())[1].as_int().value_or(0), shard});
+    }
+    if (ts.empty()) { std::fprintf(stderr, "Qwen/%s has no MTP tensors.\n", base.c_str()); return false; }
+    std::string data, hdr = "{";
+    for (const T& t : ts) {
+        if (!http_get(url + t.shard, tmp, heads[t.shard].first + t.a, heads[t.shard].first + t.b - 1, body)) {
+            std::fprintf(stderr, "The download of %s did not finish; run the same command again.\n", t.name.c_str());
+            return false;
+        }
+        hdr += (hdr.size() > 1 ? "," : "") + ("\"" + t.name + "\":{\"dtype\":\"" + t.dtype + "\",\"shape\":" + t.shape +
+               ",\"data_offsets\":[" + std::to_string(data.size()) + "," + std::to_string(data.size() + body.size()) + "]}");
+        data += body;
+    }
+    hdr += "}";
+    while (hdr.size() % 8) hdr += ' ';
+    const fs::path part = fs::path(path_utf8(dest) + ".part");
+    {
+        std::ofstream f(part, std::ios::binary | std::ios::trunc);
+        const uint64_t n = hdr.size();
+        f.write(reinterpret_cast<const char*>(&n), 8);
+        f.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+        f.write(data.data(), static_cast<std::streamsize>(data.size()));
+        if (!f.flush()) return false;
+    }
+    fs::rename(part, dest, ec);
+    if (ec) return false;
+    std::printf("Done: %s (%.0f MB)\n", path_utf8(dest).c_str(), data.size() / 1e6);
+    return true;
+}
+
+int cmd_pull_mtp(int argc, char** argv) {
+    if (argc < 3) {
+        std::fprintf(stderr, "Use: ramyainfer pull-mtp <model file or name>, e.g. ramyainfer pull-mtp models\\Qwen3.5-4B-Q4_K_M.packed\n");
+        return 1;
+    }
+    const std::string base = model_base_name(fs::path(argv[2]).stem().string());
+    if (!mtp_head_eligible(base)) {
+        std::fprintf(stderr, "%s: draft heads are fetched for Qwen3.5 models of 4B and more (smaller ones do not get faster).\n",
+                     base.c_str());
+        return 1;
+    }
+    return fetch_mtp_head(base) ? 0 : 1;
+}
 
 int cmd_pull(int argc, char** argv) {
     bool vision = true;
@@ -351,6 +466,7 @@ int cmd_pull(int argc, char** argv) {
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--no-vision") vision = false;
+        else if (a == "--no-mtp") g_pull_mtp = false;
         else if (a == "--list" || a == "list") what.clear();
         else what = a;
     }
@@ -384,6 +500,8 @@ int cmd_pull(int argc, char** argv) {
         if (!download(base + m->mmproj + "?download=true", fs::path("models") / dest, m->mmproj_gb * 1e9, dest.c_str()))
             std::fprintf(stderr, "(the model works without it; only image input needs it)\n");
     }
+    if (g_pull_mtp && mtp_head_eligible(model_base_name(fs::path(m->file).stem().string())))
+        fetch_mtp_head(model_base_name(fs::path(m->file).stem().string()));
     std::printf("\nDone: %s\nStart chatting with:   ramyainfer chat\n"
                 "or in your web browser: ramyainfer web\n", path_utf8(final_path).c_str());
     return 0;

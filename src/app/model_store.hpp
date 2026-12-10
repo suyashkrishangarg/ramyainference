@@ -43,6 +43,14 @@ inline std::string model_base_name(std::string stem) {
 }
 
 const std::vector<CatalogModel>& model_catalog();
+
+// The draft head (MTP) of a Qwen3.5 model of 4B or more: GGUF files leave it out, so it is fetched from the original
+// checkpoint (Qwen/<base>, only its mtp.* tensors, by byte ranges) into models/<base>.mtp.safetensors. `chat`,
+// `web` and `serve` use it automatically for faster answers (same output). Returns true if the file is there.
+bool mtp_head_eligible(const std::string& base);
+bool fetch_mtp_head(const std::string& base);
+// ramyainfer pull-mtp <model file or base name>
+int cmd_pull_mtp(int argc, char** argv);
 const CatalogModel* find_catalog_model(const std::string& name);
 
 // Total physical memory in GB (0 if unknown).

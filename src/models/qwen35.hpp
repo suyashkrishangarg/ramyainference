@@ -508,7 +508,8 @@ private:
     size_t spec_pos_ = 0;
     // Persistent prompt cache (Qwen35RunConfig::prompt_cache_dir).
     struct PcSnap { size_t pos; std::vector<float> s, conv; };
-    std::vector<PcSnap> pc_snaps_;   // DeltaNet snapshots taken during the current prefill
+    std::vector<PcSnap> pc_snaps_;
+    bool synth_mtp_ = false;         // the MTP layer comes only from --mtp-head (the model file has none)   // DeltaNet snapshots taken during the current prefill
     size_t pc_loaded_ = 0;           // tokens the last prefill_prompt loaded from disk
     bool pc_saved_ = false;          // the last prefill_prompt wrote a cache file
     bool pc_usable(const std::vector<int32_t>& prompt) const;

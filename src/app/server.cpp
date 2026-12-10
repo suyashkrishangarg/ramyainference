@@ -1688,6 +1688,7 @@ int run_server(const ServeOptions& opt) {
     eo.gpu_mode = opt.gpu_mode;
     eo.speculate = opt.speculate;
     eo.draft = opt.draft;
+    eo.mtp_head = opt.mtp_head;
     eo.cache_ram_mb = opt.cache_ram_mb;
     eo.mmproj = opt.mmproj;
     eo.cache_type = opt.cache_type;
@@ -1695,6 +1696,7 @@ int run_server(const ServeOptions& opt) {
     eo.prompt_cache_mb = opt.prompt_cache_mb;
     eo.loras = opt.loras;
     if (opt.parallel > 1 && eo.draft == "auto") eo.draft = "off"; // a draft model works one request at a time
+    if (opt.parallel > 1 && eo.mtp_head == "auto") eo.mtp_head = "off"; // so does the draft head
     std::fprintf(stderr, "Loading the model ...\n");
     auto er = load_chat_engine(eo);
     if (!er) {
@@ -1782,6 +1784,7 @@ int cmd_serve(int argc, char** argv, bool web) {
         else if (a == "--lora-scaled") { std::string f = next(); o.loras.push_back(f + "=" + next()); }
         else if (a == "--parallel" || a == "-np") o.parallel = std::atoi(next());
         else if (a == "--prompt-cache") o.prompt_cache = next();
+        else if (a == "--mtp-head") o.mtp_head = next();
         else if (a == "--prompt-cache-mb") o.prompt_cache_mb = std::strtoull(next(), nullptr, 10);
         else if (a == "--pooling") {
             const std::string v = next();
@@ -1795,7 +1798,7 @@ int cmd_serve(int argc, char** argv, bool web) {
         else if (a == "--slot-save-path") o.slot_save_path = next();
         else if (a == "-h" || a == "--help") {
             std::printf("ramyainfer %s [-m model] [--host 127.0.0.1] [--port 8080] [--ctx 4096] [-t threads]\n"
-                        "               [--gpu auto|cuda|vk|off] [--speculate] [--draft auto|off|PATH] [--cache-ram MB] [--mmproj auto|off|FILE] [--cache-type bf16|q8_0|q4_0] [--lora FILE[:scale]] [--prompt-cache DIR] [--parallel N] [--pooling mean|last] [--alias name] [--%s] [--no-switch]\n"
+                        "               [--gpu auto|cuda|vk|off] [--speculate] [--draft auto|off|PATH] [--cache-ram MB] [--mmproj auto|off|FILE] [--cache-type bf16|q8_0|q4_0] [--lora FILE[:scale]] [--prompt-cache DIR] [--mtp-head auto|off|FILE] [--parallel N] [--pooling mean|last] [--alias name] [--%s] [--no-switch]\n"
                         "Without -m it uses the model in the 'models' folder (or asks which one).\n"
                         "A request naming another model in the 'models' folder (\"model\": \"Qwen3.5-2B-Q8_0\" or\n"
                         "\"qwen3.5-2b\") loads it in place of the current one; --no-switch keeps the first model.\n"
