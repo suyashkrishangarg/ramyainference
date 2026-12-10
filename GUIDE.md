@@ -560,6 +560,23 @@ In the web page, the **Models** button (bottom right) lists every model with its
 - **Open a model file...** and **Add a folder...** open the Windows file picker. The picker can appear behind the
   browser window; look for it in the taskbar.
 
+**Browsing Hugging Face.** The panel's **Hugging Face** tab searches Hugging Face live as you type. You can sort by
+most downloaded, trending, newest or most liked. Each result shows:
+
+- the model's architecture, marked **runs here** or **not supported yet**;
+- its size in parameters, downloads, likes and the date it was last updated.
+
+**Files** lists the repository's downloads, with:
+
+- the size (a model split into parts counts as one file);
+- the quantization, and whether that format runs here yet;
+- whether it fits this computer's memory.
+
+**Download** fetches the file into the `models` folder with a progress bar. Cancel stops it, and Resume continues
+where it stopped. The download includes the model's vision file and, for Qwen3.5 4B and larger, its draft head. When
+it finishes, **Use** loads it. The search goes from your browser straight to huggingface.co; downloads are made by
+ramyainfer with `curl` and stop when the server closes. Private and gated repositories are not supported.
+
 You can also paste a path. A request may also name a model by its full path (`"model": "D:\\AI\\x.gguf"`). Adding,
 switching by path and opening windows work only while the server listens on this computer alone (`--host 127.0.0.1`,
 the default) and only from its own page or local programs; other web sites you have open cannot use them.

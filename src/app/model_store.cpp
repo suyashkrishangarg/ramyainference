@@ -624,6 +624,108 @@ int pull_from_hf(const std::string& spec, bool vision) {
 
 } // namespace
 
+std::string hf_plan(const std::string& repo, const std::string& file, bool vision, std::vector<HfFile>& out) {
+    out.clear();
+    if (std::count(repo.begin(), repo.end(), '/') != 1 || !safe_hf_part(repo, true) || !safe_hf_part(file, true) ||
+        !file.ends_with(".gguf"))
+        return "not a Hugging Face model file: " + repo + " / " + file;
+    std::error_code ec;
+    fs::create_directories("models", ec);
+    static std::atomic<int> seq{0};
+    const fs::path tmp = fs::path("models") / (".hf-info-" + std::to_string(++seq) + ".json");
+    std::string body;
+    if (!http_get("https://huggingface.co/api/models/" + repo + "?blobs=true", tmp, -1, -1, body))
+        return "cannot read " + repo + " on Hugging Face (private and gated repositories are not supported)";
+    auto js = parse_json(body);
+    const JsonValue* sib = js ? js->get("siblings") : nullptr;
+    if (!sib || !sib->as_array()) return "unexpected answer from Hugging Face for " + repo;
+    std::map<std::string, double> sizes;
+    std::vector<std::string> projectors;
+    for (const JsonValue& e : *sib->as_array()) {
+        const JsonValue* n = e.get("rfilename");
+        if (!n || !n->as_string() || !n->as_string()->ends_with(".gguf")) continue;
+        const JsonValue* sz = e.get("size");
+        sizes[*n->as_string()] = sz && sz->as_double() ? *sz->as_double() : 0.0;
+        if (n->as_string()->find("mmproj") != std::string::npos) projectors.push_back(*n->as_string());
+    }
+    if (!sizes.count(file)) return file + " is not in " + repo;
+    const std::string base = "https://huggingface.co/" + repo + "/resolve/main/";
+    auto add = [&](const std::string& name, const std::string& dest_name, bool optional) {
+        out.push_back({base + name + "?download=true", path_utf8(fs::path("models") / u8path(dest_name)), dest_name,
+                       sizes[name], optional});
+    };
+    // A split model (name-00001-of-00003.gguf): every part; packing joins them.
+    const size_t L = file.size();
+    auto digits = [&](size_t a) { for (size_t i = a; i < a + 5; ++i) if (file[i] < '0' || file[i] > '9') return false; return true; };
+    std::string stem = fs::path(file).stem().string();
+    if (L > 20 && file[L - 20] == '-' && file.compare(L - 14, 4, "-of-") == 0 && digits(L - 19) && digits(L - 10)) {
+        const int count = std::atoi(file.substr(L - 10, 5).c_str());
+        const std::string prefix = file.substr(0, L - 20);
+        for (int i = 1; i <= count; ++i) {
+            char suf[32];
+            std::snprintf(suf, sizeof(suf), "-%05d-of-%05d.gguf", i, count);
+            if (!sizes.count(prefix + suf)) return "part " + prefix + suf + " is missing from " + repo;
+            add(prefix + suf, fs::path(prefix + suf).filename().string(), false);
+        }
+        stem = fs::path(prefix).filename().string();
+    } else {
+        add(file, fs::path(file).filename().string(), false);
+    }
+    if (vision && !projectors.empty()) {
+        std::string pj = projectors.front();
+        for (const std::string& p : projectors)
+            if (upper(p).find("F16") != std::string::npos && upper(p).find("BF16") == std::string::npos) pj = p;
+        add(pj, "mmproj-" + model_base_name(stem) + "-F16.gguf", true);
+    }
+    return {};
+}
+
+std::string hf_download(const HfFile& f, const std::atomic<bool>& cancel, std::string& part_path) {
+    std::error_code ec;
+    const fs::path dest = u8path(f.dest);
+    if (fs::exists(dest, ec)) return {};
+    const fs::path part = fs::path(dest.wstring() + L".part");
+    part_path = path_utf8(part);
+    if (!have_command("curl")) return "curl is not installed";
+#ifdef _WIN32
+    // A child of a job object that closes with us: closing the server also stops the download.
+    static HANDLE job = [] {
+        HANDLE j = CreateJobObjectW(nullptr, nullptr);
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION li{};
+        li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (j) SetInformationJobObject(j, JobObjectExtendedLimitInformation, &li, sizeof(li));
+        return j;
+    }();
+    std::wstring cmd = L"curl.exe -s -L --fail --retry 5 --retry-delay 3 -C - -o \"" + part.wstring() + L"\" \"" +
+                       fs::path(u8path(f.url)).wstring() + L"\"";
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, nullptr, &si, &pi))
+        return "cannot start curl";
+    if (job) AssignProcessToJobObject(job, pi.hProcess);
+    ResumeThread(pi.hThread);
+    CloseHandle(pi.hThread);
+    while (WaitForSingleObject(pi.hProcess, 250) == WAIT_TIMEOUT) {
+        if (cancel.load()) { TerminateProcess(pi.hProcess, 1); WaitForSingleObject(pi.hProcess, 5000); break; }
+    }
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess);
+    if (cancel.load()) return "cancelled";
+    if (code != 0) return "the download stopped (curl code " + std::to_string(code) + "); try again to continue it";
+#else
+    std::string q = path_utf8(part), u = f.url;
+    const int rc = std::system(("curl -s -L --fail --retry 5 --retry-delay 3 -C - -o '" + q + "' '" + u + "'").c_str());
+    if (cancel.load()) return "cancelled";
+    if (rc != 0) return "the download stopped; try again to continue it";
+#endif
+    const uintmax_t got = fs::file_size(part, ec);
+    if (ec || (f.size > 0 && static_cast<double>(got) < f.size * 0.99)) return "the file is smaller than expected; try again";
+    fs::rename(part, dest, ec);
+    return ec ? "cannot rename " + path_utf8(part) + ": " + ec.message() : std::string();
+}
+
 bool mtp_head_eligible(const std::string& base) {
     if (base.rfind("Qwen3.5-", 0) != 0 || base.size() < 10 || base.back() != 'B') return false;
     for (size_t i = 8; i + 1 < base.size(); ++i)

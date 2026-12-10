@@ -33,7 +33,17 @@
     '#ri-models .ri-sub{font-size:12px;opacity:.7;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
     '#ri-models .ri-tag{font-size:11px;border-radius:6px;padding:1px 6px;margin-left:6px;background:var(--ri-bg2);border:1px solid var(--ri-border)}',
     '#ri-models .ri-status{padding:10px 18px;border-top:1px solid var(--ri-border);font-size:13px;min-height:18px}',
-    '#ri-models .ri-h{font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:.04em;opacity:.65;margin:14px 0 4px}'
+    '#ri-models .ri-h{font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:.04em;opacity:.65;margin:14px 0 4px}',
+    '#ri-models .ri-tabs{display:flex;gap:4px}',
+    '#ri-models .ri-tabs button.ri-cur{background:var(--ri-accent);color:#fff;border-color:var(--ri-accent)}',
+    '#ri-models select{border:1px solid var(--ri-border);background:var(--ri-bg2);color:var(--ri-fg);border-radius:8px;padding:6px;font:inherit;font-size:13px}',
+    '#ri-models .ri-ok{color:#16a34a;border-color:#16a34a55}',
+    '#ri-models .ri-warn{color:#d97706;border-color:#d9770655}',
+    '#ri-models .ri-bad{color:#dc2626;border-color:#dc262655}',
+    '#ri-models .ri-files{margin:0 0 6px 18px}',
+    '#ri-models .ri-prog{height:6px;border-radius:3px;background:var(--ri-bg2);overflow:hidden;margin-top:4px}',
+    '#ri-models .ri-prog>div{height:100%;background:var(--ri-accent)}',
+    '#ri-models a{color:inherit}'
   ].join('');
 
   function theme() {
@@ -69,7 +79,8 @@
     });
   }
 
-  var ov = null, statusEl = null, busy = false;
+  var ov = null, statusEl = null, busy = false, tab = 'local', lib = null;
+  var hub = {q: '', sort: 'downloads', results: null, open: {}, files: {}, dl: [], timer: null, poll: null};
 
   function setStatus(t) { if (statusEl) statusEl.textContent = t || ''; }
 
@@ -96,6 +107,8 @@
   function render(data) {
     var body = ov.querySelector('.ri-body');
     body.textContent = '';
+    ov.querySelectorAll('.ri-tabs button').forEach(function (b) { b.classList.toggle('ri-cur', b.getAttribute('data-tab') === tab); });
+    if (tab === 'hub') { renderHub(body, data); return; }
     var manage = data.can_manage;
     if (manage) {
       var pathIn = el('input', {type: 'text', placeholder: 'or paste the path of a .gguf / .packed file or a folder'});
@@ -159,7 +172,159 @@
   }
 
   function refresh(msg) {
-    return api('library').then(function (d) { if (ov) { render(d); setStatus(msg || ''); } });
+    return api('library').then(function (d) { lib = d; if (ov) { render(d); setStatus(msg || ''); } });
+  }
+
+  // ---- Hugging Face: live search (the browser asks huggingface.co directly), downloads run in ramyainfer ----
+  var HF = 'https://huggingface.co';
+  var BAD_QUANT = /(^|[^A-Z0-9])(IQ1_|IQ2_|IQ3_|Q2_K|Q3_K|TQ1_0|TQ2_0)/;
+
+  function gb(b) { return (b / 1e9).toFixed(b >= 1e10 ? 0 : 1) + ' GB'; }
+  function params(n) { return !n ? '' : n >= 1e9 ? (n / 1e9).toFixed(n >= 1e10 ? 0 : 1) + 'B' : Math.round(n / 1e6) + 'M'; }
+  function count(n) { return n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? Math.round(n / 1e3) + 'k' : String(n || 0); }
+  function quantOf(name) {
+    var m = name.replace(/\.gguf$/i, '').replace(/-\d{5}-of-\d{5}$/, '').match(/((UD-)?(I?Q\d[_A-Z0-9]*|BF16|F16|F32|MXFP4[_A-Z0-9]*|NVFP4|PQ2_0|PTQ1_0))$/i);
+    return m ? m[1].toUpperCase() : '';
+  }
+
+  function hubSearch() {
+    var u = HF + '/api/models?filter=gguf&limit=30&direction=-1&sort=' + hub.sort +
+      '&expand[]=gguf&expand[]=downloads&expand[]=likes&expand[]=lastModified' + (hub.q ? '&search=' + encodeURIComponent(hub.q) : '');
+    setStatus('Searching Hugging Face ...');
+    return fetch(u).then(function (r) { if (!r.ok) throw new Error('Hugging Face answered ' + r.status); return r.json(); })
+      .then(function (list) { hub.results = list; setStatus(list.length ? '' : 'Nothing found.'); if (ov && tab === 'hub') render(lib); });
+  }
+
+  function hubFiles(repo) {
+    if (hub.files[repo]) return Promise.resolve();
+    return fetch(HF + '/api/models/' + repo + '?blobs=true').then(function (r) {
+      if (!r.ok) throw new Error('Hugging Face answered ' + r.status + ' for ' + repo);
+      return r.json();
+    }).then(function (j) {
+      var groups = {}, order = [], vision = false;
+      (j.siblings || []).forEach(function (s) {
+        var n = s.rfilename;
+        if (!/\.gguf$/i.test(n)) return;
+        if (/mmproj/i.test(n)) { vision = true; return; }
+        var key = n.replace(/-\d{5}-of-\d{5}\.gguf$/i, '.gguf');
+        if (!groups[key]) { groups[key] = {name: n, size: 0, parts: 0}; order.push(key); }
+        groups[key].size += s.size || 0;
+        groups[key].parts++;
+        if (/-00001-of-/.test(n)) groups[key].name = n;
+      });
+      hub.files[repo] = {vision: vision, list: order.map(function (k) { return groups[k]; })
+        .sort(function (a, b) { return a.size - b.size; })};
+    });
+  }
+
+  function pollDownloads() {
+    return api('downloads').then(function (d) {
+      var was = hub.dl.filter(function (x) { return x.state === 'downloading' || x.state === 'starting' || x.state === 'extras'; }).length;
+      hub.dl = d;
+      var now = d.filter(function (x) { return x.state === 'downloading' || x.state === 'starting' || x.state === 'extras'; }).length;
+      if (was && !now) return refresh();      // one finished: it is in the model list now
+      if (ov && tab === 'hub') render(lib);
+    }).then(function () {
+      var active = hub.dl.some(function (x) { return x.state === 'downloading' || x.state === 'starting' || x.state === 'extras'; });
+      clearTimeout(hub.poll);
+      if (active && ov) hub.poll = setTimeout(pollDownloads, 1000);
+    }).catch(function () {});
+  }
+
+  function localByName(name) {
+    if (!lib) return null;
+    var stem = name.split('/').pop().replace(/\.gguf$/i, '').replace(/-\d{5}-of-\d{5}$/, '').toLowerCase();
+    return lib.models.find(function (m) { return m.id.toLowerCase() === stem; }) || null;
+  }
+
+  function renderHub(body, data) {
+    var manage = data && data.can_manage;
+    var q = el('input', {type: 'text', placeholder: 'Search Hugging Face models (e.g. qwen3.5, nanbeige, coder)'});
+    q.value = hub.q;
+    q.addEventListener('input', function () {
+      hub.q = q.value.trim();
+      clearTimeout(hub.timer);
+      hub.timer = setTimeout(function () { hubSearch().catch(function (e) { setStatus('Error: ' + e.message); }); }, 350);
+    });
+    var sort = el('select', null, [['downloads', 'Most downloaded'], ['trendingScore', 'Trending'], ['lastModified', 'Newest'], ['likes', 'Most liked']]
+      .map(function (o) { var x = el('option', {value: o[0], text: o[1]}); if (o[0] === hub.sort) x.selected = true; return x; }));
+    sort.addEventListener('change', function () { hub.sort = sort.value; hubSearch().catch(function (e) { setStatus('Error: ' + e.message); }); });
+    body.appendChild(el('div', {class: 'ri-bar'}, [q, sort]));
+    if (document.activeElement === document.body) setTimeout(function () { q.focus(); q.setSelectionRange(q.value.length, q.value.length); }, 0);
+    var ram = data ? data.ram_gb : 0;
+
+    if (hub.dl.length) {
+      body.appendChild(el('div', {class: 'ri-h', text: 'Downloads'}));
+      hub.dl.slice().reverse().forEach(function (d) {
+        var pct = d.total > 0 ? Math.min(100, 100 * d.done / d.total) : 0;
+        var info = d.state === 'downloading' ? gb(d.done) + ' of ' + gb(d.total) + ' (' + pct.toFixed(0) + '%)'
+          : d.state === 'extras' ? 'getting its draft head (makes it faster) ...'
+          : d.state === 'starting' ? 'starting ...' : d.state === 'done' ? 'downloaded' : d.state + (d.error ? ': ' + d.error : '');
+        var main = el('div', {class: 'ri-main'}, [el('div', {class: 'ri-name', text: d.file.split('/').pop(), title: d.repo + '/' + d.file}),
+          el('div', {class: 'ri-sub', text: d.repo + '  ·  ' + info})]);
+        if (d.state === 'downloading') main.appendChild(el('div', {class: 'ri-prog'}, [el('div', {style: 'width:' + pct + '%'})]));
+        var btns = [];
+        if (d.state === 'downloading' || d.state === 'starting')
+          btns.push(el('button', {text: 'Cancel', onclick: act(function () { return api('download/cancel', {id: d.id}).then(pollDownloads); })}));
+        if (d.state === 'failed' || d.state === 'cancelled')
+          btns.push(el('button', {text: d.state === 'cancelled' ? 'Resume' : 'Retry', onclick: act(function () {
+            return api('download', {repo: d.repo, file: d.file}).then(pollDownloads); })}));
+        if (d.state === 'done' && manage)
+          btns.push(el('button', {class: 'ri-primary', text: 'Use', onclick: act(function () {
+            return useModel({name: d.file.split('/').pop(), path: d.path}); })}));
+        body.appendChild(el('div', {class: 'ri-row'}, [main].concat(btns)));
+      });
+    }
+
+    if (!hub.results) {
+      body.appendChild(el('div', {class: 'ri-sub', text: 'Loading the most downloaded GGUF models ...'}));
+      hubSearch().catch(function (e) { setStatus('Error: ' + e.message + ' (is this computer online?)'); });
+      return;
+    }
+    body.appendChild(el('div', {class: 'ri-h', text: 'Models on Hugging Face (GGUF)'}));
+    hub.results.forEach(function (r) {
+      var g = r.gguf || {};
+      var arch = g.architecture || '';
+      var runs = data && data.archs.indexOf(arch) >= 0;
+      var name = el('div', {class: 'ri-name'}, [el('a', {href: HF + '/' + r.id, target: '_blank', rel: 'noopener', text: r.id})]);
+      if (arch) name.appendChild(el('span', {class: 'ri-tag ' + (runs ? 'ri-ok' : 'ri-bad'), text: runs ? arch + ' · runs here' : arch + ' · not supported yet'}));
+      if (g.total) name.appendChild(el('span', {class: 'ri-tag', text: params(g.total)}));
+      var sub = el('div', {class: 'ri-sub', text: '↓ ' + count(r.downloads) + '   ♥ ' + count(r.likes) +
+        (r.lastModified ? '   updated ' + r.lastModified.slice(0, 10) : '') + (g.context_length ? '   context ' + count(g.context_length) : '')});
+      var isOpen = !!hub.open[r.id];
+      var toggle = el('button', {text: isOpen ? 'Hide files' : 'Files', onclick: act(function () {
+        hub.open[r.id] = !hub.open[r.id];
+        if (!hub.open[r.id]) { render(lib); return; }
+        setStatus('Reading the files of ' + r.id + ' ...');
+        return hubFiles(r.id).then(function () { setStatus(''); render(lib); });
+      })});
+      body.appendChild(el('div', {class: 'ri-row'}, [el('div', {class: 'ri-main'}, [name, sub]), toggle]));
+      if (!isOpen || !hub.files[r.id]) return;
+      var box = el('div', {class: 'ri-files'});
+      var fl = hub.files[r.id];
+      if (fl.vision) box.appendChild(el('div', {class: 'ri-sub', text: 'Can look at pictures: its vision file downloads with the model.'}));
+      if (!fl.list.length) box.appendChild(el('div', {class: 'ri-sub', text: 'No .gguf model files in this repository.'}));
+      fl.list.forEach(function (f) {
+        var qn = quantOf(f.name);
+        var bad = BAD_QUANT.test(qn);
+        var fit = !ram ? '' : f.size / 1e9 <= ram * 0.75 ? 'fits in memory' : f.size / 1e9 <= ram ? 'tight fit' : 'bigger than memory (slow)';
+        var nm = el('div', {class: 'ri-name', text: f.name.split('/').pop().replace(/-00001-of-(\d{5})/, ' ($1 parts)'), title: f.name});
+        nm.appendChild(el('span', {class: 'ri-tag', text: gb(f.size)}));
+        if (qn) nm.appendChild(el('span', {class: 'ri-tag', text: qn}));
+        if (bad) nm.appendChild(el('span', {class: 'ri-tag ri-bad', text: 'format not supported yet'}));
+        else if (fit) nm.appendChild(el('span', {class: 'ri-tag ' + (fit === 'fits in memory' ? 'ri-ok' : 'ri-warn'), text: fit}));
+        var have = localByName(f.name);
+        var btn;
+        if (have && manage) btn = el('button', {class: have.loaded ? '' : 'ri-primary', text: have.loaded ? 'In use' : 'Use',
+          onclick: act(function () { return useModel(have); })});
+        else if (manage) btn = el('button', {class: runs && !bad ? 'ri-primary' : '', text: 'Download', onclick: act(function () {
+          return api('download', {repo: r.id, file: f.name}).then(function () { setStatus('Download started.'); return pollDownloads(); });
+        })});
+        if (btn && have && have.loaded) btn.disabled = true;
+        box.appendChild(el('div', {class: 'ri-row'}, [el('div', {class: 'ri-main'}, [nm])].concat(btn ? [btn] : [])));
+      });
+      body.appendChild(box);
+    });
   }
 
   function open() {
@@ -167,13 +332,16 @@
     theme();
     statusEl = el('div', {class: 'ri-status'});
     ov = el('div', {id: 'ri-models-ov'}, [el('div', {id: 'ri-models', role: 'dialog', 'aria-label': 'Models'}, [
-      el('header', null, [el('h2', {text: 'Models on this computer'}), el('button', {text: 'Close', onclick: close})]),
+      el('header', null, [el('h2', {text: 'Models'}), el('div', {class: 'ri-tabs'}, [
+        el('button', {'data-tab': 'local', text: 'On this computer', onclick: function () { tab = 'local'; if (lib) render(lib); }}),
+        el('button', {'data-tab': 'hub', text: 'Hugging Face', onclick: function () { tab = 'hub'; if (lib) render(lib); pollDownloads(); }})
+      ]), el('button', {text: 'Close', onclick: close})]),
       el('div', {class: 'ri-body', text: 'Looking for models ...'}),
       statusEl
     ])]);
     ov.addEventListener('click', function (e) { if (e.target === ov) close(); });
     document.body.appendChild(ov);
-    refresh().catch(function (e) { setStatus('Error: ' + e.message); });
+    refresh().then(pollDownloads).catch(function (e) { setStatus('Error: ' + e.message); });
   }
 
   function init() {

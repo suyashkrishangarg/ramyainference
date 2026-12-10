@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <cctype>
+#include <atomic>
 #include <string>
 #include <vector>
 
@@ -84,6 +85,21 @@ bool is_model_file_path(const std::string& path);
 std::string pick_model_path_dialog(bool folder);
 // Opens the file manager at `path` (the file selected), or at the folder itself.
 bool reveal_in_file_manager(const std::string& path);
+// Downloading a model file chosen in the web page's Hugging Face browser.
+struct HfFile {
+    std::string url;   // https://huggingface.co/<repo>/resolve/main/<file>
+    std::string dest;  // UTF-8 path in the models folder
+    std::string label; // file name shown while it downloads
+    double size = 0.0; // bytes (0 = unknown)
+    bool optional = false; // the vision projector: the model works without it
+};
+// The files to fetch for `file` of `repo` (every part of a split model, plus the vision projector when `vision` and the
+// repository has one). Returns "" or what went wrong.
+std::string hf_plan(const std::string& repo, const std::string& file, bool vision, std::vector<HfFile>& out);
+// Downloads one file through a .part file (continued by a later try); stops early when `cancel` becomes true.
+// `part_path` is set to the .part file being written (its size is the progress). Returns "" or the error.
+std::string hf_download(const HfFile& f, const std::atomic<bool>& cancel, std::string& part_path);
+
 // ramyainfer models [add <file or folder> | remove <path>]
 int cmd_models(int argc, char** argv);
 

@@ -1554,6 +1554,75 @@ std::string ollama_show_json(const ServerState& st) {
            (st.engine->can_see_images() ? ",\"vision\"" : "") + "]}";
 }
 
+// Downloads started from the web page's Hugging Face browser. Each runs on its own thread; the page polls
+// /ramyainfer/downloads for progress. They finish into the models folder, where the model list finds them.
+struct DlJob {
+    int id = 0;
+    std::string repo, file, state = "starting", error, part, path; // state: starting|downloading|extras|done|failed|cancelled
+    std::vector<HfFile> files;
+    double total = 0, done_before = 0;
+    std::atomic<bool> cancel{false};
+};
+std::mutex g_dl_mu;
+std::vector<std::shared_ptr<DlJob>> g_dl;
+
+void run_download(std::shared_ptr<DlJob> j, bool extras) {
+    auto set = [&](const char* st, const std::string& err = "") {
+        std::lock_guard<std::mutex> lk(g_dl_mu);
+        j->state = st;
+        j->error = err;
+    };
+    std::vector<HfFile> files;
+    if (std::string e = hf_plan(j->repo, j->file, extras, files); !e.empty()) { set("failed", e); return; }
+    {
+        std::lock_guard<std::mutex> lk(g_dl_mu);
+        j->files = files;
+        for (const HfFile& f : files) j->total += f.size;
+        j->path = files.front().dest;
+        j->state = "downloading";
+    }
+    std::fprintf(stderr, "[serve] downloading %s from %s\n", j->file.c_str(), j->repo.c_str());
+    for (const HfFile& f : files) {
+        std::string part;
+        {
+            std::lock_guard<std::mutex> lk(g_dl_mu);
+            j->part = narrow_utf8(std::filesystem::path(widen_utf8(f.dest + ".part")).wstring());
+        }
+        const std::string e = hf_download(f, j->cancel, part);
+        if (!e.empty() && (!f.optional || j->cancel.load())) {
+            set(j->cancel.load() ? "cancelled" : "failed", e);
+            std::fprintf(stderr, "[serve] download of %s: %s\n", j->file.c_str(), e.c_str());
+            return;
+        }
+        std::lock_guard<std::mutex> lk(g_dl_mu);
+        j->done_before += f.size;
+        j->part.clear();
+    }
+    const std::string base = model_base_name(std::filesystem::path(widen_utf8(j->path)).stem().string());
+    if (extras && j->files.size() >= 1 && mtp_head_eligible(base)) { set("extras"); fetch_mtp_head(base); }
+    set("done");
+    std::fprintf(stderr, "[serve] downloaded %s\n", j->path.c_str());
+}
+
+std::string downloads_json() {
+    std::lock_guard<std::mutex> lk(g_dl_mu);
+    std::string out = "[";
+    for (size_t i = 0; i < g_dl.size(); ++i) {
+        const DlJob& j = *g_dl[i];
+        double done = j.done_before;
+        std::error_code ec;
+        if (!j.part.empty() && j.state == "downloading") { // a stopped job's .part may already belong to a new try
+            const auto n = std::filesystem::file_size(widen_utf8(j.part), ec);
+            if (!ec) done += static_cast<double>(n);
+        }
+        out += (i ? "," : "") + std::string("{\"id\":") + std::to_string(j.id) + ",\"repo\":\"" + json_escape(j.repo) +
+               "\",\"file\":\"" + json_escape(j.file) + "\",\"state\":\"" + j.state + "\",\"error\":\"" +
+               json_escape(j.error) + "\",\"total\":" + std::to_string(j.total) + ",\"done\":" + std::to_string(done) +
+               ",\"path\":\"" + json_escape(j.path) + "\"}";
+    }
+    return out + "]";
+}
+
 // A request made by this server's own page (or by a program such as curl, which sends no Origin), not by another
 // web site the browser happens to have open: the /ramyainfer/ endpoints below can open windows and load files.
 bool same_origin(const HttpRequest& req) {
@@ -1568,6 +1637,10 @@ bool handle_models_api(SOCKET s, ServerState& st, const HttpRequest& req, const 
     if (path.rfind("/ramyainfer/", 0) != 0 || path == "/ramyainfer/models.js") return false;
     namespace fs = std::filesystem;
     const bool manage = st.local_only && st.allow_switch;
+    if (path == "/ramyainfer/downloads" && req.method == "GET") {
+        send_response(s, 200, "OK", downloads_json());
+        return true;
+    }
     if (path == "/ramyainfer/library" && req.method == "GET") {
         std::string loaded;
         { std::shared_lock<std::shared_mutex> lk(st.model_mu); loaded = narrow_utf8(st.engine_opts.model_path); }
@@ -1581,6 +1654,9 @@ bool handle_models_api(SOCKET s, ServerState& st, const HttpRequest& req, const 
 #else
                         ",\"can_browse\":false" +
 #endif
+                        // What the Hugging Face browser marks as runnable (see load_chat_engine in engine.cpp).
+                        ",\"archs\":[\"qwen3\",\"qwen35\",\"qwen3moe\",\"qwen35moe\",\"qwen4exp\",\"nanbeige\",\"inkling2\","
+                        "\"inkling2_loop\"],\"ram_gb\":" + std::to_string(total_ram_gb()) +
                         ",\"models\":[";
         bool first = true;
         for (const LocalModel& m : find_local_models()) {
@@ -1636,6 +1712,31 @@ bool handle_models_api(SOCKET s, ServerState& st, const HttpRequest& req, const 
         }
         if (!reveal_in_file_manager(target)) send_error(s, 404, "Not Found", "cannot open " + target);
         else ok("");
+    } else if (path == "/ramyainfer/download") {
+        auto j = std::make_shared<DlJob>();
+        j->repo = get_str(*jr, "repo");
+        j->file = get_str(*jr, "file");
+        const JsonValue* ex = jr->get("extras");
+        const bool extras = !(ex && ex->as_bool() && !*ex->as_bool());
+        {
+            std::lock_guard<std::mutex> lk(g_dl_mu);
+            for (const auto& o : g_dl)
+                if (o->repo == j->repo && o->file == j->file && (o->state == "starting" || o->state == "downloading" || o->state == "extras")) {
+                    send_error(s, 409, "Conflict", "already downloading " + j->file);
+                    return true;
+                }
+            j->id = static_cast<int>(g_dl.size()) + 1;
+            g_dl.push_back(j);
+        }
+        std::thread([j, extras] { run_download(j, extras); }).detach();
+        ok(",\"id\":" + std::to_string(j->id));
+    } else if (path == "/ramyainfer/download/cancel") {
+        const JsonValue* idv = jr->get("id");
+        const int id = idv && idv->as_double() ? static_cast<int>(*idv->as_double()) : 0;
+        std::lock_guard<std::mutex> lk(g_dl_mu);
+        bool hit = false;
+        for (auto& o : g_dl) if (o->id == id) { o->cancel = true; hit = true; }
+        if (hit) ok(""); else send_error(s, 404, "Not Found", "no such download");
     } else if (path == "/ramyainfer/use") {
         std::error_code ec;
         if (!is_model_file_path(arg) || !fs::is_regular_file(widen_utf8(arg), ec)) {
