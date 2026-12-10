@@ -107,6 +107,7 @@ struct HttpRequest {
     std::string method, path, body;
     bool accept_gzip = false;
     std::string if_none_match;
+    std::string host, origin, fetch_site; // for same_origin()
 };
 
 bool read_request(SOCKET s, HttpRequest& req) {
@@ -140,6 +141,9 @@ bool read_request(SOCKET s, HttpRequest& req) {
             if (key == "content-length") content_length = static_cast<size_t>(std::strtoull(val.c_str(), nullptr, 10));
             else if (key == "accept-encoding") req.accept_gzip = val.find("gzip") != std::string::npos;
             else if (key == "if-none-match") req.if_none_match = val;
+            else if (key == "host") req.host = val;
+            else if (key == "origin") req.origin = val;
+            else if (key == "sec-fetch-site") req.fetch_site = val;
         }
         pos = next;
     }
@@ -317,6 +321,7 @@ struct ServerState {
     std::unique_ptr<ChatEngine> owned; // the loaded model
     EngineOptions engine_opts;         // how it was loaded (a switch loads the next model the same way)
     bool allow_switch = true;
+    bool local_only = true; // listening on this computer only (127.0.0.1): models may be loaded by path
     std::string slot_save_path;
     // Readers on connection threads (/props, /v1/models, ...) hold it shared; a model switch holds it
     // exclusively, so nobody uses a model while it is being replaced.
@@ -474,18 +479,28 @@ void setup_parallel(ServerState& st) {
 // Switches to the model a request names, if it is another model in the models folder (by file name, or by
 // its `ramyainfer pull` name). Unknown names keep the loaded model: many apps send a fixed name.
 // Runs on the model thread; refuses while parallel requests are still using the current model.
+// A full path to a model file also works when the server listens on this computer only (local_only): any model on
+// the computer can be loaded, while a server open to the network only offers the models it lists.
 Result<void> ensure_model(ServerState& st, const std::string& requested) {
     if (!st.allow_switch || requested.empty()) return {};
-    const std::string want = model_key(requested);
-    if (want == model_key(st.model_id)) return {};
-    std::string cat_key;
-    if (const CatalogModel* c = find_catalog_model(want)) cat_key = model_key(c->file);
+    namespace fs = std::filesystem;
+    std::error_code ec;
     std::string target;
-    for (const LocalModel& m : find_local_models()) {
-        const std::string k = model_key(m.name);
-        if (k == want || (!cat_key.empty() && k == cat_key)) { target = m.path; break; }
+    if (st.local_only && requested.find_first_of("/\\") != std::string::npos && is_model_file_path(requested) &&
+        fs::is_regular_file(widen_utf8(requested), ec)) {
+        if (fs::equivalent(widen_utf8(requested), st.engine_opts.model_path, ec)) return {};
+        target = requested;
+    } else {
+        const std::string want = model_key(requested);
+        if (want == model_key(st.model_id)) return {};
+        std::string cat_key;
+        if (const CatalogModel* c = find_catalog_model(want)) cat_key = model_key(c->file);
+        for (const LocalModel& m : find_local_models()) {
+            const std::string k = model_key(m.name);
+            if (k == want || (!cat_key.empty() && k == cat_key)) { target = m.path; break; }
+        }
+        if (target.empty() || model_key(target) == model_key(narrow_utf8(st.engine_opts.model_path))) return {};
     }
-    if (target.empty() || model_key(target) == model_key(narrow_utf8(st.engine_opts.model_path))) return {};
     if (st.busy > 0)
         return fail("cannot switch to '" + requested + "' while other requests use " + st.model_id + "; try again when they finish");
     std::fprintf(stderr, "[serve] switching model: %s -> %s\n", st.model_id.c_str(), model_stem(target).c_str());
@@ -1539,6 +1554,104 @@ std::string ollama_show_json(const ServerState& st) {
            (st.engine->can_see_images() ? ",\"vision\"" : "") + "]}";
 }
 
+// A request made by this server's own page (or by a program such as curl, which sends no Origin), not by another
+// web site the browser happens to have open: the /ramyainfer/ endpoints below can open windows and load files.
+bool same_origin(const HttpRequest& req) {
+    if (!req.fetch_site.empty() && req.fetch_site != "same-origin" && req.fetch_site != "none") return false;
+    if (req.origin.empty()) return true;
+    return req.origin == "http://" + req.host;
+}
+
+// The Models panel of the web page (src/app/webui/models_panel.js): every model on this computer, the model library,
+// the system file picker and "show in folder". Returns false if `path` is not one of these endpoints.
+bool handle_models_api(SOCKET s, ServerState& st, const HttpRequest& req, const std::string& path) {
+    if (path.rfind("/ramyainfer/", 0) != 0 || path == "/ramyainfer/models.js") return false;
+    namespace fs = std::filesystem;
+    const bool manage = st.local_only && st.allow_switch;
+    if (path == "/ramyainfer/library" && req.method == "GET") {
+        std::string loaded;
+        { std::shared_lock<std::shared_mutex> lk(st.model_mu); loaded = narrow_utf8(st.engine_opts.model_path); }
+        std::error_code ec;
+        const fs::path loaded_abs = fs::absolute(widen_utf8(loaded), ec);
+        const ModelLibrary lib = load_model_library();
+        std::string j = "{\"loaded\":\"" + json_escape(manage ? narrow_utf8(loaded_abs.wstring()) : st.model_id) +
+                        "\",\"loaded_id\":\"" + json_escape(st.model_id) + "\",\"can_manage\":" + (manage ? "true" : "false") +
+#ifdef _WIN32
+                        ",\"can_browse\":" + (manage ? "true" : "false") +
+#else
+                        ",\"can_browse\":false" +
+#endif
+                        ",\"models\":[";
+        bool first = true;
+        for (const LocalModel& m : find_local_models()) {
+            const fs::path p = widen_utf8(m.path);
+            const bool is_loaded = fs::equivalent(p, loaded_abs, ec);
+            const bool in_lib = std::find(lib.files.begin(), lib.files.end(), m.path) != lib.files.end();
+            j += std::string(first ? "" : ",") + "{\"id\":\"" + json_escape(model_stem(m.name)) + "\",\"name\":\"" +
+                 json_escape(m.name) + "\",\"size_gb\":" + std::to_string(m.size_gb) + ",\"source\":\"" + m.source +
+                 "\",\"loaded\":" + (is_loaded ? "true" : "false") + ",\"in_library\":" + (in_lib ? "true" : "false");
+            if (manage) j += ",\"path\":\"" + json_escape(m.path) + "\",\"folder\":\"" +
+                             json_escape(narrow_utf8(p.parent_path().wstring())) + "\"";
+            j += "}";
+            first = false;
+        }
+        j += "],\"folders\":[";
+        if (manage)
+            for (size_t i = 0; i < lib.folders.size(); ++i) j += (i ? ",\"" : "\"") + json_escape(lib.folders[i]) + "\"";
+        j += "]}";
+        send_response(s, 200, "OK", j);
+        return true;
+    }
+    if (req.method != "POST") { send_error(s, 405, "Method Not Allowed", "use POST"); return true; }
+    if (!manage) {
+        send_error(s, 403, "Forbidden", st.allow_switch ? "the server is open to the network (--host): models can be "
+                   "managed only from this computer's own server (127.0.0.1)" : "model switching is off (--no-switch)");
+        return true;
+    }
+    if (!same_origin(req)) { send_error(s, 403, "Forbidden", "not from this server's page"); return true; }
+    auto jr = parse_json(req.body.empty() ? "{}" : req.body);
+    if (!jr) { send_error(s, 400, "Bad Request", "invalid JSON body"); return true; }
+    const std::string arg = get_str(*jr, "path");
+    auto ok = [&](const std::string& extra) { send_response(s, 200, "OK", "{\"ok\":true" + extra + "}"); };
+    if (path == "/ramyainfer/browse") {
+        const std::string picked = pick_model_path_dialog(get_str(*jr, "kind") == "folder");
+        if (!picked.empty()) {
+            const std::string err = model_library_add(picked);
+            if (!err.empty()) { send_error(s, 400, "Bad Request", err); return true; }
+        }
+        ok(",\"path\":\"" + json_escape(picked) + "\"");
+    } else if (path == "/ramyainfer/add") {
+        const std::string err = model_library_add(arg);
+        if (!err.empty()) send_error(s, 400, "Bad Request", err);
+        else ok("");
+    } else if (path == "/ramyainfer/remove") {
+        if (!model_library_remove(arg)) send_error(s, 404, "Not Found", "not in the model list: " + arg);
+        else ok("");
+    } else if (path == "/ramyainfer/reveal") {
+        std::string target = arg;
+        if (target.empty()) { // the models folder
+            std::error_code ec;
+            fs::create_directories("models", ec);
+            target = narrow_utf8(fs::absolute("models", ec).wstring());
+        }
+        if (!reveal_in_file_manager(target)) send_error(s, 404, "Not Found", "cannot open " + target);
+        else ok("");
+    } else if (path == "/ramyainfer/use") {
+        std::error_code ec;
+        if (!is_model_file_path(arg) || !fs::is_regular_file(widen_utf8(arg), ec)) {
+            send_error(s, 400, "Bad Request", "not a model file (.gguf or .packed): " + arg);
+            return true;
+        }
+        Result<void> r;
+        st.model_thread.run([&] { r = ensure_model(st, arg); });
+        if (!r) send_error(s, 409, "Conflict", r.error().message);
+        else ok(",\"model\":\"" + json_escape(st.model_id) + "\"");
+    } else {
+        send_error(s, 404, "Not Found", "unknown endpoint");
+    }
+    return true;
+}
+
 void handle_client(SOCKET s, ServerState& st) {
     HttpRequest req;
     if (!read_request(s, req)) return;
@@ -1550,6 +1663,7 @@ void handle_client(SOCKET s, ServerState& st) {
     if (req.method == "OPTIONS") {
         send_all(s, "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\n"
                     "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nConnection: close\r\n\r\n");
+    } else if (handle_models_api(s, st, req, path)) {
     } else if (req.method == "GET" && (path == "/lite" || path == "/lite/")) {
         send_response(s, 200, "OK", std::string_view(reinterpret_cast<const char*>(kWebUiHtml), sizeof(kWebUiHtml) - 1),
                       "text/html; charset=utf-8");
@@ -1710,6 +1824,7 @@ int run_server(const ServeOptions& opt) {
     st.engine = st.owned.get();
     st.engine_opts = eo;
     st.allow_switch = opt.allow_switch;
+    st.local_only = opt.host == "127.0.0.1" || opt.host == "localhost" || opt.host == "::1";
     st.slot_save_path = opt.slot_save_path;
     st.model_id = opt.model_id;
     st.parallel = opt.parallel;

@@ -60,9 +60,32 @@ struct LocalModel {
     std::string path; // UTF-8
     std::string name; // file name
     double size_gb = 0.0;
+    // "models": the models folder (or next to the program); "added": in the model library (you added the file or
+    // its folder); "found": a folder other apps download to (LM Studio, Hugging Face, Downloads, ...).
+    std::string source = "models";
 };
-// Models (.packed preferred over a .gguf of the same name) in ./models, <exe dir>/models, . and <exe dir>.
+// Every model on this computer that we know of (.packed preferred over a .gguf of the same name in the same folder):
+// ./models, <exe dir>/models, . and <exe dir>; the files and folders in the model library; and the folders other
+// apps download models to. Vision projectors, later parts of split models and files under 100 MB are left out.
 std::vector<LocalModel> find_local_models();
+
+// The model library: model files and folders you added (`ramyainfer models add`, or Models in the web page), kept in
+// %APPDATA%\ramyainfer\library.json (~/.config/ramyainfer/library.json on Linux).
+struct ModelLibrary { std::vector<std::string> files, folders; }; // UTF-8 absolute paths
+ModelLibrary load_model_library();
+// Adds a model file (.gguf / .packed) or a folder to search. Returns "" or what is wrong with `path`.
+std::string model_library_add(const std::string& path);
+// Removes a file or folder from the library (the file itself is not touched). False if it was not in it.
+bool model_library_remove(const std::string& path);
+// True for a .gguf / .packed chat model file (not a vision projector).
+bool is_model_file_path(const std::string& path);
+// The system's file picker, on this computer's screen (Windows): a model file, or a folder. "" if cancelled or
+// not available.
+std::string pick_model_path_dialog(bool folder);
+// Opens the file manager at `path` (the file selected), or at the folder itself.
+bool reveal_in_file_manager(const std::string& path);
+// ramyainfer models [add <file or folder> | remove <path>]
+int cmd_models(int argc, char** argv);
 
 // Picks the model for chat/web when -m was not given. Prints guidance and returns "" if there is none or
 // the user cancelled.

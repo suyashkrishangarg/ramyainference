@@ -3,6 +3,7 @@
 
 #include "platform/os.hpp"
 #include <xxhash.h>
+#include <cstdlib>
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -620,6 +621,48 @@ std::wstring default_packed_path(const std::wstring& gguf) {
     std::filesystem::path p(gguf);
     p.replace_extension(L".packed");
     return p.wstring();
+}
+
+namespace {
+std::filesystem::path packed_cache_dir() {
+#ifdef _WIN32
+    if (const wchar_t* la = _wgetenv(L"LOCALAPPDATA"); la && *la) return std::filesystem::path(la) / L"ramyainfer" / L"packed";
+#else
+    if (const char* x = std::getenv("XDG_CACHE_HOME"); x && *x) return std::filesystem::path(x) / "ramyainfer" / "packed";
+    if (const char* h = std::getenv("HOME"); h && *h) return std::filesystem::path(h) / ".cache" / "ramyainfer" / "packed";
+#endif
+    return {};
+}
+
+// Cache name: the model's name plus a hash of its full path and size, so two files with the same name differ.
+std::filesystem::path cached_packed_path(const std::wstring& gguf) {
+    const std::filesystem::path dir = packed_cache_dir();
+    if (dir.empty()) return {};
+    std::error_code ec;
+    const std::filesystem::path abs = std::filesystem::absolute(gguf, ec);
+    const std::wstring key = (ec ? std::filesystem::path(gguf) : abs).wstring() + L"|" +
+                             std::to_wstring(std::filesystem::file_size(gguf, ec));
+    const uint64_t h = XXH3_64bits(key.data(), key.size() * sizeof(wchar_t));
+    wchar_t hex[17];
+    std::swprintf(hex, 17, L"%016llx", static_cast<unsigned long long>(h));
+    return dir / (std::filesystem::path(default_packed_path(gguf)).stem().wstring() + L"-" + std::wstring(hex, 8) + L".packed");
+}
+} // namespace
+
+Result<std::wstring> packed_for_gguf(const std::wstring& gguf) {
+    std::error_code ec;
+    const std::wstring sib = default_packed_path(gguf);
+    if (std::filesystem::exists(sib, ec)) return sib;
+    const std::filesystem::path alt = cached_packed_path(gguf);
+    if (!alt.empty() && std::filesystem::exists(alt, ec)) return alt.wstring();
+    auto r = pack_gguf_sidecar(gguf, sib);
+    if (r) return sib;
+    if (alt.empty()) return r.error();
+    std::filesystem::create_directories(alt.parent_path(), ec);
+    std::fprintf(stderr, "Cannot write next to the model (%s); packing into %s instead.\n", r.error().message.c_str(),
+                 alt.parent_path().string().c_str());
+    if (auto r2 = pack_gguf_sidecar(gguf, alt.wstring()); !r2) return r2.error();
+    return alt.wstring();
 }
 
 namespace {

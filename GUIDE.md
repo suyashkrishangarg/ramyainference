@@ -541,6 +541,29 @@ current model and loads that one (a 2B model takes about 2 seconds), then answer
 as `"gpt-4o"`, use the loaded model, so apps that send a fixed name keep working. If the new model cannot be loaded
 the previous one is loaded again and the request gets an error. `--no-switch` keeps the first model.
 
+**Any model on this computer.** Besides the `models` folder, `chat`, `web` and `serve` see:
+
+- models you added, with `ramyainfer models add <file or folder>` or in the web page (below);
+- the folders other apps download to: LM Studio, the Hugging Face cache, llama.cpp's `-hf` downloads, GPT4All, Jan,
+  `Downloads` and a `models` folder in your user folder.
+
+`ramyainfer models` lists them all with their folders, and `ramyainfer models remove <path>` takes one off the list (the
+file stays where it is). `-m` takes any path, for example `ramyainfer chat -m "D:\AI\some-model-Q4_K_M.gguf"`. A
+`.gguf` is converted once to a `.packed` file next to it. If that folder cannot be written to (another app's folder, a
+read-only drive), the `.packed` file goes to `%LOCALAPPDATA%\ramyainfer\packed` instead. The original file is never
+changed. The list is kept in `%APPDATA%\ramyainfer\library.json`.
+
+In the web page, the **Models** button (bottom right) lists every model with its folder:
+
+- **Use** switches the chat to that model.
+- **Show in folder** opens it in File Explorer.
+- **Open a model file...** and **Add a folder...** open the Windows file picker. The picker can appear behind the
+  browser window; look for it in the taskbar.
+
+You can also paste a path. A request may also name a model by its full path (`"model": "D:\\AI\\x.gguf"`). Adding,
+switching by path and opening windows work only while the server listens on this computer alone (`--host 127.0.0.1`,
+the default) and only from its own page or local programs; other web sites you have open cannot use them.
+
 | Endpoint | Notes |
 | :--- | :--- |
 | `GET /` | llama.cpp's chat web UI (prebuilt, `third_party/llama-ui`, served gzipped); `GET /lite`: our small page |

@@ -106,8 +106,9 @@ set(LLAMA_UI_CPP ${CMAKE_BINARY_DIR}/generated/llama_ui_assets.cpp)
 add_custom_command(
     OUTPUT ${LLAMA_UI_CPP}
     COMMAND ${CMAKE_COMMAND} -DARCHIVE=${LLAMA_UI_ARCHIVE} -DOUT=${LLAMA_UI_CPP}
-            -DWORK=${CMAKE_BINARY_DIR}/llama_ui_work -P ${CMAKE_SOURCE_DIR}/cmake/embed_llama_ui.cmake
-    DEPENDS ${LLAMA_UI_ARCHIVE} ${CMAKE_SOURCE_DIR}/cmake/embed_llama_ui.cmake
+            -DWORK=${CMAKE_BINARY_DIR}/llama_ui_work -DEXTRA_JS=${CMAKE_SOURCE_DIR}/src/app/webui/models_panel.js
+            -P ${CMAKE_SOURCE_DIR}/cmake/embed_llama_ui.cmake
+    DEPENDS ${LLAMA_UI_ARCHIVE} ${CMAKE_SOURCE_DIR}/cmake/embed_llama_ui.cmake ${CMAKE_SOURCE_DIR}/src/app/webui/models_panel.js
     COMMENT "Embedding the llama.cpp web UI"
     VERBATIM)
 
@@ -117,7 +118,7 @@ target_include_directories(ramyainfer PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_include_directories(ramyainfer PRIVATE ${CMAKE_BINARY_DIR}/generated)
 target_link_libraries(ramyainfer PRIVATE winfer_core)
 if(WIN32)
-    target_link_libraries(ramyainfer PRIVATE ws2_32 shell32)
+    target_link_libraries(ramyainfer PRIVATE ws2_32 shell32 ole32)
 endif()
 
 add_executable(test_slice1 tests/test_slice1.cpp)

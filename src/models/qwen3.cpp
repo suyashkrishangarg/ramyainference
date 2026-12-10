@@ -129,14 +129,9 @@ Result<void> Qwen3Model::load(const std::wstring& model_path, const Qwen3RunConf
     // Resolve .packed path (auto-create sidecar if passed .gguf without sibling .packed)
     std::wstring packed_path = model_path;
     if (!packed_path.ends_with(L".packed")) {
-        std::filesystem::path gp(model_path);
-        std::filesystem::path pp = default_packed_path(model_path);
-        std::error_code ec;
-        if (!std::filesystem::exists(pp, ec)) {
-            auto pr = pack_gguf_sidecar(gp.wstring(), pp.wstring());
-            if (!pr) return pr.error();
-        }
-        packed_path = pp.wstring();
+        auto pr = packed_for_gguf(model_path);
+        if (!pr) return pr.error();
+        packed_path = *pr;
     }
 
     auto pf_r = PackedFile::open(packed_path);

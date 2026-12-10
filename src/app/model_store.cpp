@@ -16,7 +16,10 @@
 #include <set>
 #include <string>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#include <shellapi.h>
+#include <shobjidl.h>
+#else
 #include <unistd.h>
 #endif
 
@@ -89,43 +92,296 @@ std::string path_utf8(const fs::path& p) {
 }
 
 bool is_model_file(const fs::path& p) {
-    const std::string ext = p.extension().string();
+    std::string ext = p.extension().string();
+    for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     if (ext != ".gguf" && ext != ".packed") return false;
-    const std::string stem = p.stem().string();
-    // Not chat models: vision projectors, partial downloads.
-    return stem.find("mmproj") == std::string::npos;
+    std::string stem = p.stem().string();
+    for (char& c : stem) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    // Not chat models: vision projectors, temporary join files, the 2nd.. parts of a split model.
+    if (stem.find("mmproj") != std::string::npos || stem.ends_with(".merged")) return false;
+    const size_t of = stem.rfind("-of-");
+    if (of != std::string::npos && of >= 6 && stem.compare(of - 6, 6, "-00001") != 0 && stem[of - 6] == '-') return false;
+    return true;
+}
+
+fs::path u8path(const std::string& s) { return fs::path(std::u8string(s.begin(), s.end())); }
+
+fs::path env_path(const char* name) {
+#ifdef _WIN32
+    std::wstring w(name, name + std::strlen(name));
+    const wchar_t* v = _wgetenv(w.c_str());
+    return (v && *v) ? fs::path(v) : fs::path();
+#else
+    const char* v = std::getenv(name);
+    return (v && *v) ? fs::path(v) : fs::path();
+#endif
+}
+
+fs::path library_file() {
+#ifdef _WIN32
+    const fs::path base = env_path("APPDATA");
+    return base.empty() ? fs::path() : base / "ramyainfer" / "library.json";
+#else
+    fs::path base = env_path("XDG_CONFIG_HOME");
+    if (base.empty() && !env_path("HOME").empty()) base = env_path("HOME") / ".config";
+    return base.empty() ? fs::path() : base / "ramyainfer" / "library.json";
+#endif
+}
+
+bool save_library(const ModelLibrary& lib) {
+    const fs::path f = library_file();
+    if (f.empty()) return false;
+    std::error_code ec;
+    fs::create_directories(f.parent_path(), ec);
+    auto list = [](const std::vector<std::string>& v) {
+        std::string s = "[";
+        for (size_t i = 0; i < v.size(); ++i) s += (i ? ",\n    \"" : "\n    \"") + json_escape(v[i]) + "\"";
+        return s + (v.empty() ? "]" : "\n  ]");
+    };
+    const std::string body = "{\n  \"files\": " + list(lib.files) + ",\n  \"folders\": " + list(lib.folders) + "\n}\n";
+    const fs::path tmp = fs::path(f.wstring() + L".tmp");
+    {
+        std::ofstream o(tmp, std::ios::binary | std::ios::trunc);
+        o << body;
+        if (!o.flush()) return false;
+    }
+    fs::rename(tmp, f, ec);
+    return !ec;
+}
+
+// Folders other apps download models to (searched only if they exist).
+std::vector<std::pair<fs::path, int>> app_model_dirs() { // {folder, how deep to look}
+    std::vector<std::pair<fs::path, int>> v;
+#ifdef _WIN32
+    const fs::path home = env_path("USERPROFILE");
+#else
+    const fs::path home = env_path("HOME");
+#endif
+    if (!home.empty()) {
+        v.push_back({home / ".lmstudio" / "models", 4});                 // LM Studio
+        v.push_back({home / ".cache" / "lm-studio" / "models", 4});      // LM Studio (older)
+        v.push_back({home / ".cache" / "huggingface" / "hub", 5});       // Hugging Face downloads
+        v.push_back({home / ".cache" / "llama.cpp", 2});                 // llama.cpp -hf downloads
+        v.push_back({home / "models", 3});
+        v.push_back({home / "Downloads", 2});
+        v.push_back({home / "Documents" / "models", 3});
+    }
+    if (const fs::path hf = env_path("HF_HOME"); !hf.empty()) v.push_back({hf / "hub", 5});
+#ifdef _WIN32
+    if (const fs::path la = env_path("LOCALAPPDATA"); !la.empty()) {
+        v.push_back({la / "nomic.ai" / "GPT4All", 2});                   // GPT4All
+        v.push_back({la / "llama.cpp", 2});
+    }
+    if (const fs::path ad = env_path("APPDATA"); !ad.empty()) v.push_back({ad / "Jan" / "data" / "models", 4}); // Jan
+#endif
+    return v;
 }
 
 } // namespace
 
+bool is_model_file_path(const std::string& path) { return is_model_file(u8path(path)); }
+
+ModelLibrary load_model_library() {
+    ModelLibrary lib;
+    const fs::path f = library_file();
+    std::ifstream in(f, std::ios::binary);
+    if (!in) return lib;
+    const std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    auto j = parse_json(body);
+    if (!j) return lib;
+    auto read = [&](const char* key, std::vector<std::string>& out) {
+        if (const JsonValue* a = j->get(key); a && a->as_array())
+            for (const JsonValue& v : *a->as_array()) if (v.as_string()) out.push_back(*v.as_string());
+    };
+    read("files", lib.files);
+    read("folders", lib.folders);
+    return lib;
+}
+
+std::string model_library_add(const std::string& path) {
+    std::error_code ec;
+    fs::path p = u8path(path);
+    if (path.empty() || !fs::exists(p, ec)) return "not found: " + path;
+    p = fs::weakly_canonical(fs::absolute(p, ec), ec);
+    const std::string u = path_utf8(p);
+    ModelLibrary lib = load_model_library();
+    if (fs::is_directory(p, ec)) {
+        if (std::find(lib.folders.begin(), lib.folders.end(), u) == lib.folders.end()) lib.folders.push_back(u);
+    } else if (is_model_file(p)) {
+        if (std::find(lib.files.begin(), lib.files.end(), u) == lib.files.end()) lib.files.push_back(u);
+    } else {
+        return "not a model file (.gguf or .packed): " + path;
+    }
+    return save_library(lib) ? std::string() : "cannot save the model list in " + path_utf8(library_file());
+}
+
+bool model_library_remove(const std::string& path) {
+    ModelLibrary lib = load_model_library();
+    std::error_code ec;
+    const std::string canon = path_utf8(fs::weakly_canonical(fs::absolute(u8path(path), ec), ec));
+    bool hit = false;
+    for (auto* v : {&lib.files, &lib.folders}) {
+        const size_t n = v->size();
+        v->erase(std::remove_if(v->begin(), v->end(), [&](const std::string& s) { return s == path || s == canon; }), v->end());
+        hit = hit || v->size() != n;
+    }
+    return hit && save_library(lib);
+}
+
 std::vector<LocalModel> find_local_models() {
-    std::vector<fs::path> dirs = {fs::current_path() / "models", exe_dir() / "models", fs::current_path(), exe_dir()};
-    std::set<fs::path> seen_dirs;
-    std::map<std::string, LocalModel> by_stem; // stem -> best file
-    std::vector<std::string> order;
-    for (const auto& d : dirs) {
+    struct Root { fs::path dir; int depth; const char* source; };
+    std::vector<Root> roots;
+    for (const fs::path& d : {fs::current_path() / "models", exe_dir() / "models", fs::current_path(), exe_dir()})
+        roots.push_back({d, 0, "models"});
+    const ModelLibrary lib = load_model_library();
+    for (const std::string& d : lib.folders) roots.push_back({u8path(d), 4, "added"});
+    for (const auto& [d, depth] : app_model_dirs()) roots.push_back({d, depth, "found"});
+
+    std::vector<LocalModel> out;
+    std::set<std::string> seen_files;                      // canonical paths
+    std::map<std::string, size_t> by_dir_stem;             // folder|stem -> index in out (.packed beats .gguf)
+    std::set<std::pair<std::string, uint64_t>> seen_copy;  // the same file in two places: list it once
+    auto consider = [&](const fs::path& file, const char* source) {
         std::error_code ec;
-        const fs::path cd = fs::weakly_canonical(d, ec);
-        if (ec || !seen_dirs.insert(cd).second || !fs::is_directory(cd, ec)) continue;
-        for (const auto& e : fs::directory_iterator(cd, ec)) {
-            if (!e.is_regular_file(ec) || !is_model_file(e.path())) continue;
-            if (e.file_size(ec) < (100ull << 20)) continue; // test fixtures and stubs, not chat models
-            const std::string stem = path_utf8(e.path().stem());
-            LocalModel lm{path_utf8(e.path()), path_utf8(e.path().filename()),
-                          static_cast<double>(e.file_size(ec)) / 1e9};
-            auto it = by_stem.find(stem);
-            if (it == by_stem.end()) {
-                by_stem.emplace(stem, lm);
-                order.push_back(stem);
-            } else if (e.path().extension() == ".packed" && !it->second.path.ends_with(".packed")) {
-                it->second = lm; // the packed copy loads faster
+        if (!is_model_file(file)) return;
+        const uint64_t size = fs::file_size(file, ec);
+        if (ec || size < (100ull << 20)) return; // test fixtures and stubs, not chat models
+        const fs::path canon = fs::weakly_canonical(file, ec);
+        const std::string cpath = path_utf8(ec ? file : canon);
+        if (!seen_files.insert(cpath).second) return;
+        const std::string stem = path_utf8(file.stem());
+        // The path as found (a Hugging Face cache entry is a link to a file named by its hash: keep the readable name).
+        const fs::path shown = fs::absolute(file, ec);
+        LocalModel lm{path_utf8(ec ? file : shown), path_utf8(file.filename()), static_cast<double>(size) / 1e9, source};
+        const std::string key = path_utf8(canon.parent_path()) + "|" + stem;
+        if (auto it = by_dir_stem.find(key); it != by_dir_stem.end()) {
+            if (file.extension() == ".packed") out[it->second] = lm; // the packed copy loads faster
+            return;
+        }
+        if (!seen_copy.insert({stem, size}).second) return;
+        by_dir_stem[key] = out.size();
+        out.push_back(lm);
+    };
+    std::set<fs::path> seen_dirs;
+    for (const Root& r : roots) {
+        std::error_code ec;
+        const fs::path cd = fs::weakly_canonical(r.dir, ec);
+        if (ec || !fs::is_directory(cd, ec)) continue;
+        if (r.depth == 0) {
+            if (!seen_dirs.insert(cd).second) continue;
+            for (const auto& e : fs::directory_iterator(cd, fs::directory_options::skip_permission_denied, ec))
+                if (e.is_regular_file(ec)) consider(e.path(), r.source);
+            continue;
+        }
+        size_t visited = 0;
+        for (auto it = fs::recursive_directory_iterator(cd, fs::directory_options::skip_permission_denied, ec);
+             !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+            if (++visited > 20000) break; // a huge folder: stop rather than hang
+            if (it->is_directory(ec)) {
+                const std::string n = path_utf8(it->path().filename());
+                if (it.depth() >= r.depth || (!n.empty() && n[0] == '.' && n != ".lmstudio")) it.disable_recursion_pending();
+                continue;
             }
+            if (it->is_regular_file(ec)) consider(it->path(), r.source);
         }
     }
-    std::vector<LocalModel> out;
-    for (const auto& s : order) out.push_back(by_stem[s]);
-    std::sort(out.begin(), out.end(), [](const LocalModel& a, const LocalModel& b) { return a.size_gb < b.size_gb; });
+    for (const std::string& f : lib.files) consider(u8path(f), "added");
+    std::stable_sort(out.begin(), out.end(), [](const LocalModel& a, const LocalModel& b) {
+        const int ra = a.source == std::string("models") ? 0 : 1, rb = b.source == std::string("models") ? 0 : 1;
+        return ra != rb ? ra < rb : a.size_gb < b.size_gb;
+    });
     return out;
+}
+
+std::string pick_model_path_dialog(bool folder) {
+#ifdef _WIN32
+    const HRESULT hi = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    std::string out;
+    IFileOpenDialog* dlg = nullptr;
+    if (SUCCEEDED(CoCreateInstance(__uuidof(FileOpenDialog), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) {
+        DWORD opts = 0;
+        dlg->GetOptions(&opts);
+        dlg->SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | (folder ? FOS_PICKFOLDERS : FOS_FILEMUSTEXIST));
+        dlg->SetTitle(folder ? L"ramyainfer: choose a folder with models" : L"ramyainfer: choose a model file");
+        if (!folder) {
+            const COMDLG_FILTERSPEC spec[] = {{L"Models (*.gguf, *.packed)", L"*.gguf;*.packed"}, {L"All files", L"*.*"}};
+            dlg->SetFileTypes(2, spec);
+        }
+        // The program runs behind the browser: an invisible always-on-top owner keeps the picker in front.
+        HWND owner = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"STATIC", L"ramyainfer", WS_POPUP | WS_VISIBLE,
+                                     0, 0, 0, 0, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        if (owner) SetForegroundWindow(owner);
+        if (SUCCEEDED(dlg->Show(owner))) {
+            IShellItem* item = nullptr;
+            if (SUCCEEDED(dlg->GetResult(&item))) {
+                PWSTR p = nullptr;
+                if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &p))) {
+                    out = path_utf8(fs::path(p));
+                    CoTaskMemFree(p);
+                }
+                item->Release();
+            }
+        }
+        if (owner) DestroyWindow(owner);
+        dlg->Release();
+    }
+    if (SUCCEEDED(hi)) CoUninitialize();
+    return out;
+#else
+    (void)folder;
+    return {};
+#endif
+}
+
+bool reveal_in_file_manager(const std::string& path) {
+    std::error_code ec;
+    const fs::path p = u8path(path);
+    if (path.empty() || !fs::exists(p, ec)) return false;
+    const bool dir = fs::is_directory(p, ec);
+#ifdef _WIN32
+    const std::wstring args = dir ? L"\"" + p.wstring() + L"\"" : L"/select,\"" + p.wstring() + L"\"";
+    return reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL)) > 32;
+#else
+    std::string d = path_utf8(dir ? p : p.parent_path()), q;
+    for (char c : d) q += (c == '\'' ? std::string("'\\''") : std::string(1, c));
+    return std::system(("xdg-open '" + q + "' >/dev/null 2>&1 &").c_str()) == 0;
+#endif
+}
+
+int cmd_models(int argc, char** argv) {
+    const std::string sub = argc >= 3 ? argv[2] : "";
+    if ((sub == "add" || sub == "remove") && argc < 4) {
+        std::fprintf(stderr, "Use: ramyainfer models %s <model file or folder>\n", sub.c_str());
+        return 1;
+    }
+    if (sub == "add") {
+        const std::string err = model_library_add(argv[3]);
+        if (!err.empty()) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+        std::printf("Added. It now shows up in `ramyainfer chat`, the web page and the server's model list.\n");
+        return 0;
+    }
+    if (sub == "remove") {
+        if (!model_library_remove(argv[3])) { std::fprintf(stderr, "Not in your model list: %s\n", argv[3]); return 1; }
+        std::printf("Removed from the list (the file itself was not touched).\n");
+        return 0;
+    }
+    if (!sub.empty() && sub != "list") {
+        std::fprintf(stderr, "Use: ramyainfer models [list | add <file or folder> | remove <file or folder>]\n");
+        return 1;
+    }
+    const auto models = find_local_models();
+    if (models.empty()) std::printf("No models found. Download one with `ramyainfer pull`, or add one with "
+                                    "`ramyainfer models add <file or folder>`.\n");
+    for (const auto& m : models)
+        std::printf("  %-55s %6.1f GB  %-6s %s\n", m.name.c_str(), m.size_gb, m.source.c_str(),
+                    path_utf8(u8path(m.path).parent_path()).c_str());
+    const ModelLibrary lib = load_model_library();
+    if (!lib.folders.empty()) {
+        std::printf("\nFolders you added (searched for models):\n");
+        for (const auto& f : lib.folders) std::printf("  %s\n", f.c_str());
+    }
+    std::printf("\nRun any of them:  ramyainfer chat -m \"<path>\"    Add more:  ramyainfer models add <file or folder>\n");
+    return 0;
 }
 
 std::string choose_model_interactively(bool explain_if_none) {
@@ -141,8 +397,11 @@ std::string choose_model_interactively(bool explain_if_none) {
     }
     if (models.size() == 1) return models[0].path;
     std::fprintf(stderr, "\nModels on this computer:\n");
-    for (size_t i = 0; i < models.size(); ++i)
-        std::fprintf(stderr, "  %zu) %-50s %6.1f GB\n", i + 1, models[i].name.c_str(), models[i].size_gb);
+    for (size_t i = 0; i < models.size(); ++i) {
+        std::fprintf(stderr, "  %zu) %-50s %6.1f GB", i + 1, models[i].name.c_str(), models[i].size_gb);
+        if (models[i].source != "models") std::fprintf(stderr, "  in %s", path_utf8(u8path(models[i].path).parent_path()).c_str());
+        std::fprintf(stderr, "\n");
+    }
     std::fprintf(stderr, "Type a number and press Enter (just Enter = 1): ");
     std::string line;
     if (!std::getline(std::cin, line)) return {};

@@ -145,6 +145,10 @@ constexpr uint32_t kWpkGroupPerLayerEmbd = 0x7FFF0000u;
 bool split_gguf_name(const std::wstring& path, std::wstring& prefix, uint32_t& idx, uint32_t& count);
 // The .packed path for a GGUF: same name with .packed (a split model drops its -00001-of-0000N part).
 std::wstring default_packed_path(const std::wstring& gguf);
+// The .packed file a GGUF opens as: an existing one next to it or in the cache folder (%LOCALAPPDATA%\ramyainfer\
+// packed, ~/.cache/ramyainfer/packed), else a new one packed next to it, or in the cache folder when that folder cannot
+// be written (another app's model folder, a read-only drive). The GGUF itself is never changed.
+Result<std::wstring> packed_for_gguf(const std::wstring& gguf);
 // Joins the parts of a split GGUF (given its first part) into one regular GGUF.
 Result<void> merge_split_gguf(const std::wstring& first_part, const std::wstring& out_gguf);
 
