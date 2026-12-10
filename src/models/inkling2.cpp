@@ -199,6 +199,7 @@ Result<size_t> Inkling2Model::save_state(const std::wstring& path) const {
     if (state_tokens_.empty()) return fail("there is no conversation to save yet");
     InkStateHeader h{};
     std::memcpy(h.magic, "RINKST01", 8);
+    h.magic[7] = kv_type_ == KvCacheType::Q8_0 ? '8' : kv_type_ == KvCacheType::Q4_0 ? '4' : '1';
     h.model_bytes = model_bytes_;
     h.vocab = static_cast<uint32_t>(cfg_.vocab_size);
     h.n_embd = cfg_.n_embd;
@@ -213,11 +214,11 @@ Result<size_t> Inkling2Model::save_state(const std::wstring& path) const {
         put(&h, sizeof(h));
         put(state_tokens_.data(), state_tokens_.size() * sizeof(int32_t));
         for (const KvSlotState& kv : kv_slots_) {
-            const uint64_t dim = kv.cap ? static_cast<uint64_t>(kv.v - kv.k) / kv.cap : 0;
+            const uint64_t dim = kv_pos_bytes_ / sizeof(uint16_t); // row size in 16-bit units
             const uint32_t meta[3] = {kv.write_pos, kv.valid_len, static_cast<uint32_t>(dim)};
             put(meta, sizeof(meta));
-            put(kv.k, kv.valid_len * dim * sizeof(uint16_t));
-            put(kv.v, kv.valid_len * dim * sizeof(uint16_t));
+            put(kv.kq ? kv.kq : reinterpret_cast<const uint8_t*>(kv.k), kv.valid_len * kv_pos_bytes_);
+            put(kv.vq ? kv.vq : reinterpret_cast<const uint8_t*>(kv.v), kv.valid_len * kv_pos_bytes_);
         }
         for (float* c : conv_slots_) put(c, h.sconv_floats * sizeof(float));
         if (!f.flush()) return fail("write failed: " + tmp.string());
@@ -234,7 +235,10 @@ Result<size_t> Inkling2Model::load_state(const std::wstring& path) {
     if (!f) return fail("cannot open " + std::filesystem::path(path).string());
     auto get = [&](void* p, size_t n) { return static_cast<bool>(f.read(static_cast<char*>(p), static_cast<std::streamsize>(n))); };
     InkStateHeader h{};
-    if (!get(&h, sizeof(h)) || std::memcmp(h.magic, "RINKST01", 8) != 0) return fail("not a saved Inkling conversation");
+    if (!get(&h, sizeof(h)) || std::memcmp(h.magic, "RINKST0", 7) != 0) return fail("not a saved Inkling conversation");
+    if (h.magic[7] != (kv_type_ == KvCacheType::Q8_0 ? '8' : kv_type_ == KvCacheType::Q4_0 ? '4' : '1'))
+        return fail(std::string("this conversation was saved with a different cache type (now: --cache-type ") +
+                    kv_cache_type_name(kv_type_) + ")");
     if (h.model_bytes != model_bytes_ || h.vocab != cfg_.vocab_size || h.n_embd != cfg_.n_embd ||
         h.n_layer_all != cfg_.n_layer_all || h.sconv_floats != (cfg_.n_shortconv - 1) * sconv_channels_)
         return fail("this conversation was saved with a different model");
@@ -246,11 +250,12 @@ Result<size_t> Inkling2Model::load_state(const std::wstring& path) {
     for (KvSlotState& kv : kv_slots_) {
         if (!ok) break;
         uint32_t meta[3];
-        const uint64_t dim = kv.cap ? static_cast<uint64_t>(kv.v - kv.k) / kv.cap : 0;
+        const uint64_t dim = kv_pos_bytes_ / sizeof(uint16_t);
         ok = get(meta, sizeof(meta)) && meta[2] == dim && meta[1] <= kv.cap &&
              meta[1] == (std::min)(kv.cap, static_cast<uint32_t>(h.n_tokens));
         if (!ok) break;
-        ok = get(kv.k, meta[1] * dim * sizeof(uint16_t)) && get(kv.v, meta[1] * dim * sizeof(uint16_t));
+        ok = get(kv.kq ? kv.kq : reinterpret_cast<uint8_t*>(kv.k), meta[1] * kv_pos_bytes_) &&
+             get(kv.vq ? kv.vq : reinterpret_cast<uint8_t*>(kv.v), meta[1] * kv_pos_bytes_);
         kv.write_pos = meta[0];
         kv.valid_len = meta[1];
     }
@@ -535,13 +540,16 @@ Result<void> Inkling2Model::load(const std::wstring& model_path, const Inkling2R
     full_kv_cap_ = (std::max)(uint32_t(64), cfg.max_context);
     swa_kv_cap_ = (std::min)(full_kv_cap_, (std::max)(uint32_t(1), cfg_.n_swa));
     const size_t kv_dim = static_cast<size_t>(cfg_.n_head_kv) * cfg_.head_dim;
-    size_t kv_total_elems = 0;
+    kv_type_ = (cfg_.head_dim % 32 == 0) ? cfg.kv_cache_type : KvCacheType::BF16;
+    kv_pos_bytes_ = kv_type_ == KvCacheType::BF16 ? kv_dim * sizeof(uint16_t)
+                                                   : cfg_.n_head_kv * kv_row_bytes(kv_type_, cfg_.head_dim);
+    size_t kv_total_bytes = 0;
     for (uint32_t il = 0; il < cfg_.n_layer_all; ++il) {
         const uint32_t p = (il < cfg_.n_phys) ? il : cfg_.loop_start + (il - cfg_.n_phys) % (cfg_.loop_end - cfg_.loop_start);
         const uint32_t cap = cfg_.is_swa[p] ? swa_kv_cap_ : full_kv_cap_;
-        kv_total_elems += static_cast<size_t>(cap) * kv_dim * 2;
+        kv_total_bytes += static_cast<size_t>(cap) * kv_pos_bytes_ * 2;
     }
-    if (auto r = gov_.alloc_hot_arena(kv_total_elems * sizeof(uint16_t), false); r) {
+    if (auto r = gov_.alloc_hot_arena(kv_total_bytes, false); r) {
         kv_arena_ = *r;
     } else {
         return r.error();
@@ -549,16 +557,18 @@ Result<void> Inkling2Model::load(const std::wstring& model_path, const Inkling2R
     load_stats_.kv_bytes = kv_arena_.size;
     load_stats_.hot_bytes += kv_arena_.size;
 
-    uint16_t* kv_ptr = static_cast<uint16_t*>(kv_arena_.base);
+    uint8_t* kv_ptr = static_cast<uint8_t*>(kv_arena_.base);
     kv_slots_.resize(cfg_.n_layer_all);
+    const bool kv_q = kv_type_ != KvCacheType::BF16;
     for (uint32_t il = 0; il < cfg_.n_layer_all; ++il) {
         const uint32_t p = (il < cfg_.n_phys) ? il : cfg_.loop_start + (il - cfg_.n_phys) % (cfg_.loop_end - cfg_.loop_start);
         const uint32_t cap = cfg_.is_swa[p] ? swa_kv_cap_ : full_kv_cap_;
         kv_slots_[il].cap = cap;
-        kv_slots_[il].k = kv_ptr;
-        kv_ptr += static_cast<size_t>(cap) * kv_dim;
-        kv_slots_[il].v = kv_ptr;
-        kv_ptr += static_cast<size_t>(cap) * kv_dim;
+        uint8_t* kp = kv_ptr;
+        uint8_t* vp = kv_ptr + static_cast<size_t>(cap) * kv_pos_bytes_;
+        kv_ptr = vp + static_cast<size_t>(cap) * kv_pos_bytes_;
+        if (kv_q) { kv_slots_[il].kq = kp; kv_slots_[il].vq = vp; }
+        else { kv_slots_[il].k = reinterpret_cast<uint16_t*>(kp); kv_slots_[il].v = reinterpret_cast<uint16_t*>(vp); }
     }
 
     sconv_channels_ = 2u * static_cast<uint32_t>(kv_dim) + 2u * cfg_.n_embd;
@@ -1519,7 +1529,28 @@ Result<void> Inkling2Model::run_virtual_layer(uint32_t il, uint32_t ip, uint32_t
             }
         }
     };
-    if (M == 1) {
+    // Quantized cache: every key / value (also those of the current batch) is read back from its quantized row,
+    // so prefill sees exactly what token-by-token decoding sees.
+    const bool kvq = kv_type_ != KvCacheType::BF16;
+    const size_t qrb = kvq ? kv_row_bytes(kv_type_, D) : 0;
+    auto write_kv_q = [&](const float* ks, const float* vs, uint8_t* kd, uint8_t* vd, size_t n_vec) {
+        for (size_t t = 0; t < n_vec; ++t)
+            for (size_t hk = 0; hk < H_kv; ++hk) {
+                kv_store_row(kv_type_, ks + t * kv_dim + hk * D, kd + t * kv_pos_bytes_ + hk * qrb, D);
+                kv_store_row(kv_type_, vs + t * kv_dim + hk * D, vd + t * kv_pos_bytes_ + hk * qrb, D);
+            }
+    };
+    if (kvq) {
+        if (M == 1) {
+            const size_t slot_p = pos0 % kv.cap;
+            write_kv_q(k_buf_.data(), v_buf_.data(), kv.kq + slot_p * kv_pos_bytes_, kv.vq + slot_p * kv_pos_bytes_, 1);
+            kv.valid_len = (std::min)(kv.cap, pos0 + 1u);
+        } else {
+            batch_kq_.resize(M * kv_pos_bytes_);
+            batch_vq_.resize(M * kv_pos_bytes_);
+            write_kv_q(k_buf_.data(), v_buf_.data(), batch_kq_.data(), batch_vq_.data(), M);
+        }
+    } else if (M == 1) {
         const size_t slot_p = pos0 % kv.cap;
         write_kv_f16(k_buf_.data(), v_buf_.data(), kv.k + slot_p * kv_dim, kv.v + slot_p * kv_dim, 1);
         kv.valid_len = (std::min)(kv.cap, pos0 + 1u);
@@ -1533,21 +1564,7 @@ Result<void> Inkling2Model::run_virtual_layer(uint32_t il, uint32_t ip, uint32_t
     const float qk_scale = 1.0f / std::sqrt(static_cast<float>(D));
     const size_t rel_rows_full = L.u_rel_bias.size() / n_rel;
 
-    auto run_token_head = [&](size_t t, size_t h) {
-        const uint32_t pq = pos0 + static_cast<uint32_t>(t);
-        const uint32_t pk_start = (is_swa && pq >= cfg_.n_swa) ? (pq - cfg_.n_swa + 1) : 0u;
-        const size_t max_dist = (std::min)(rel_rows_full, static_cast<size_t>(pq - pk_start + 1));
-        const float* qp = q_buf_.data() + (t * H + h) * D;
-        const float* rp = r_buf_.data() + (t * H + h) * n_rel;
-        const float sink = sinks_buf_[t * H + h];
-        const size_t h_kv = h / gqa;
-        const size_t kv_off = h_kv * D;
-
-        // Precompute rel_bias[d] - sink without heap alloc in hot loop when max_dist <= 1024
-        float lb_stk[1024];
-        std::vector<float> lb_heap;
-        float* local_bias = lb_stk;
-        if (max_dist > 1024) { lb_heap.resize(max_dist); local_bias = lb_heap.data(); }
+    auto fill_bias = [&](const float* rp, float sink, size_t max_dist, float* local_bias) {
         if (n_rel == 16) {
             const __m256 r0 = _mm256_loadu_ps(rp);
             const __m256 r1 = _mm256_loadu_ps(rp + 8);
@@ -1574,6 +1591,24 @@ Result<void> Inkling2Model::run_virtual_layer(uint32_t il, uint32_t ip, uint32_t
                 local_bias[d] = dot_f32_avx2(L.u_rel_bias.data() + d * n_rel, rp, n_rel) - sink;
             }
         }
+    };
+
+    auto run_token_head = [&](size_t t, size_t h) {
+        const uint32_t pq = pos0 + static_cast<uint32_t>(t);
+        const uint32_t pk_start = (is_swa && pq >= cfg_.n_swa) ? (pq - cfg_.n_swa + 1) : 0u;
+        const size_t max_dist = (std::min)(rel_rows_full, static_cast<size_t>(pq - pk_start + 1));
+        const float* qp = q_buf_.data() + (t * H + h) * D;
+        const float* rp = r_buf_.data() + (t * H + h) * n_rel;
+        const float sink = sinks_buf_[t * H + h];
+        const size_t h_kv = h / gqa;
+        const size_t kv_off = h_kv * D;
+
+        // Precompute rel_bias[d] - sink without heap alloc in hot loop when max_dist <= 1024
+        float lb_stk[1024];
+        std::vector<float> lb_heap;
+        float* local_bias = lb_stk;
+        if (max_dist > 1024) { lb_heap.resize(max_dist); local_bias = lb_heap.data(); }
+        fill_bias(rp, sink, max_dist, local_bias);
         const float oob_bias = 0.0f - sink;
 
         float acc_v[256]{}; // D <= 128
@@ -1625,14 +1660,99 @@ Result<void> Inkling2Model::run_virtual_layer(uint32_t il, uint32_t ip, uint32_t
         vec_mul_sigmoid_f32_avx2(op, gp, D);
     };
 
-    const size_t total_th = M * H;
-    pool_.parallel_for_range(total_th, 1, [&](uint64_t b, uint64_t e, uint32_t) {
-        for (uint64_t th = b; th < e; ++th) run_token_head(static_cast<size_t>(th / H), static_cast<size_t>(th % H));
-    });
+    // Quantized cache: one (token, KV head) at a time, so each K/V row is dequantized once (in chunks) for all
+    // the query heads that share it. Same per-key arithmetic as the F16 path.
+    auto run_token_kvhead_q = [&](size_t t, size_t hk) {
+        constexpr size_t kC = 64;
+        const uint32_t pq = pos0 + static_cast<uint32_t>(t);
+        const uint32_t pk_start = (is_swa && pq >= cfg_.n_swa) ? (pq - cfg_.n_swa + 1) : 0u;
+        const size_t max_dist = (std::min)(rel_rows_full, static_cast<size_t>(pq - pk_start + 1));
+        thread_local std::vector<float> kf, vf, lb, acc, ms, se;
+        if (kf.size() < kC * D) { kf.resize(kC * D); vf.resize(kC * D); }
+        lb.resize(gqa * max_dist);
+        acc.assign(gqa * D, 0.0f);
+        ms.assign(gqa, 0.0f); // virtual zero sink logit
+        se.assign(gqa, 1.0f);
+        std::vector<float> oob(gqa);
+        for (size_t g = 0; g < gqa; ++g) {
+            const size_t h = hk * gqa + g;
+            const float sink = sinks_buf_[t * H + h];
+            fill_bias(r_buf_.data() + (t * H + h) * n_rel, sink, max_dist, lb.data() + g * max_dist);
+            oob[g] = 0.0f - sink;
+        }
+        for (uint32_t c0 = pk_start; c0 <= pq; c0 += static_cast<uint32_t>(kC)) {
+            const uint32_t c1 = (std::min)(pq + 1u, c0 + static_cast<uint32_t>(kC));
+            for (uint32_t pk = c0; pk < c1; ++pk) {
+                const uint8_t* kr;
+                const uint8_t* vr;
+                if (M > 1 && pk >= pos0) {
+                    kr = batch_kq_.data() + (pk - pos0) * kv_pos_bytes_ + hk * qrb;
+                    vr = batch_vq_.data() + (pk - pos0) * kv_pos_bytes_ + hk * qrb;
+                } else {
+                    kr = kv.kq + (pk % kv.cap) * kv_pos_bytes_ + hk * qrb;
+                    vr = kv.vq + (pk % kv.cap) * kv_pos_bytes_ + hk * qrb;
+                }
+                kv_load_row(kv_type_, kr, kf.data() + (pk - c0) * D, D);
+                kv_load_row(kv_type_, vr, vf.data() + (pk - c0) * D, D);
+            }
+            for (size_t g = 0; g < gqa; ++g) {
+                const size_t h = hk * gqa + g;
+                const float* qp = q_buf_.data() + (t * H + h) * D;
+                const float* local_bias = lb.data() + g * max_dist;
+                float* acc_v = acc.data() + g * D;
+                float max_s = ms[g], sum_e = se[g];
+                for (uint32_t pk = c0; pk < c1; ++pk) {
+                    const uint32_t dist = pq - pk;
+                    const float b = (dist < max_dist) ? local_bias[dist] : oob[g];
+                    const float sc = dot_f32_avx2(qp, kf.data() + (pk - c0) * D, D) * qk_scale + b;
+                    if (sc > max_s) {
+                        const float rescale = std::exp(max_s - sc);
+                        sum_e *= rescale;
+                        const __m256 vr8 = _mm256_set1_ps(rescale);
+                        for (size_t d = 0; d < D; d += 8) _mm256_storeu_ps(acc_v + d, _mm256_mul_ps(_mm256_loadu_ps(acc_v + d), vr8));
+                        max_s = sc;
+                    }
+                    const float w = std::exp(sc - max_s);
+                    sum_e += w;
+                    const __m256 vw = _mm256_set1_ps(w);
+                    const float* vrow = vf.data() + (pk - c0) * D;
+                    for (size_t d = 0; d < D; d += 8)
+                        _mm256_storeu_ps(acc_v + d, _mm256_fmadd_ps(_mm256_loadu_ps(vrow + d), vw, _mm256_loadu_ps(acc_v + d)));
+                }
+                ms[g] = max_s;
+                se[g] = sum_e;
+            }
+        }
+        for (size_t g = 0; g < gqa; ++g) {
+            const size_t h = hk * gqa + g;
+            const float inv = 1.0f / se[g];
+            const float* gp = attn_gate_buf_.data() + (t * H + h) * D;
+            float* op = attn_out_buf_.data() + (t * H + h) * D;
+            for (size_t d = 0; d < D; ++d) op[d] = acc[g * D + d] * inv;
+            vec_mul_sigmoid_f32_avx2(op, gp, D);
+        }
+    };
+
+    if (kvq) {
+        const size_t total = M * H_kv;
+        pool_.parallel_for_range(total, 1, [&](uint64_t b, uint64_t e, uint32_t) {
+            for (uint64_t x = b; x < e; ++x) run_token_kvhead_q(static_cast<size_t>(x / H_kv), static_cast<size_t>(x % H_kv));
+        });
+    } else {
+        const size_t total_th = M * H;
+        pool_.parallel_for_range(total_th, 1, [&](uint64_t b, uint64_t e, uint32_t) {
+            for (uint64_t th = b; th < e; ++th) run_token_head(static_cast<size_t>(th / H), static_cast<size_t>(th % H));
+        });
+    }
     if (M > 1) {
         const size_t keep_start = (M > kv.cap) ? (M - kv.cap) : 0;
         for (size_t t = keep_start; t < M; ++t) {
             const size_t sp = (pos0 + t) % kv.cap;
+            if (kvq) {
+                std::memcpy(kv.kq + sp * kv_pos_bytes_, batch_kq_.data() + t * kv_pos_bytes_, kv_pos_bytes_);
+                std::memcpy(kv.vq + sp * kv_pos_bytes_, batch_vq_.data() + t * kv_pos_bytes_, kv_pos_bytes_);
+                continue;
+            }
             std::memcpy(kv.k + sp * kv_dim, batch_k16_.data() + t * kv_dim, kv_dim * sizeof(uint16_t));
             std::memcpy(kv.v + sp * kv_dim, batch_v16_.data() + t * kv_dim, kv_dim * sizeof(uint16_t));
         }

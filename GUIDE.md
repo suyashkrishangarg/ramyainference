@@ -306,8 +306,10 @@ The answers stay good: on Qwen3.5-4B a several-turn test where the model has to 
 was answered correctly with all three settings. The exact wording can differ from `bf16` because the numbers
 are rounded. Speed is about the same (Qwen3.5-4B Q4_K_M after 4,096 tokens: 11.6 tokens/s with `bf16`, 11.4 with
 `q8_0`, 11.0 with `q4_0`). `q8_0` is the safe choice; use `q4_0` when memory is really tight. A saved
-conversation (`/save`, `?action=save`) can only be loaded with the same setting. Qwen3.5-family models only (Inkling
-and other models keep their own format).
+conversation (`/save`, `?action=save`) can only be loaded with the same setting. Works with every model:
+Qwen3.5, Qwen3.6, Qwen4, Bonsai, Nanbeige and Inkling 2. Inkling 2 Mini answered a question about a 1,400-token
+document with the same words at all three settings, with its cache at 288 MB (`bf16`), 162 MB (`q8_0`) and 90 MB
+(`q4_0`). When a CUDA GPU holds the model, the layers on the GPU keep a 16-bit cache.
 
 ### Instant answers about the same long text (`--prompt-cache`)
 

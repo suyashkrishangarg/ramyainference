@@ -56,7 +56,7 @@ struct EngineOptions {
     // Draft model for speculative decoding: "auto" (the smallest Qwen3.5 model next to the main one, used only
     // where it pays off: a dense model at least 5x its size), "off", or a model path.
     std::string   draft = "auto";
-    std::string   cache_type = "bf16"; // KV cache: bf16, q8_0 or q4_0 (Qwen3.5 family)
+    std::string   cache_type = "bf16"; // KV cache: bf16, q8_0 or q4_0 (all models; GPU-held layers stay 16-bit)
     std::string   prompt_cache;          // folder for the persistent prompt cache (empty = off; Qwen3.5 family)
     uint64_t      prompt_cache_mb = 8192;
     std::vector<std::string> loras;    // LoRA adapters, "path" or "path:scale" (Qwen3.5 family)

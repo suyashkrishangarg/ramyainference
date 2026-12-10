@@ -415,6 +415,7 @@ int cmd_run(int argc, char** argv) {
     rcfg.moe_buffered_io = moe_buffered;
         rcfg.enable_timing = profile;
         rcfg.gpu_mode = gpu_mode;
+        rcfg.kv_cache_type = g_loop_cli.kv_type;
 
         Inkling2Model model;
         auto lr = model.load(wpath, rcfg);
@@ -451,7 +452,7 @@ int cmd_run(int argc, char** argv) {
         }
         return 0;
     }
-    if (use_generic_engine(wpath, arch, force_generic)) {
+    if (use_generic_engine(wpath, arch, force_generic || g_loop_cli.kv_type != KvCacheType::BF16)) { // the Q8_0 Qwen3 engine has no quantized cache
         Qwen35RunConfig rcfg;
         rcfg.max_context = max_ctx;
         rcfg.threads = threads;
@@ -783,6 +784,7 @@ int cmd_bench(int argc, char** argv) {
     rcfg.moe_buffered_io = moe_buffered;
         rcfg.enable_timing = profile;
         rcfg.gpu_mode = gpu_mode;
+        rcfg.kv_cache_type = g_loop_cli.kv_type;
 
         Inkling2Model model;
         auto lr = model.load(wpath, rcfg);
@@ -868,7 +870,7 @@ int cmd_bench(int argc, char** argv) {
         }
         return 0;
     }
-    if (use_generic_engine(wpath, arch, force_generic)) {
+    if (use_generic_engine(wpath, arch, force_generic || g_loop_cli.kv_type != KvCacheType::BF16)) { // the Q8_0 Qwen3 engine has no quantized cache
         return run_qwen35_bench(wpath, n_prompt, n_gen, reps, threads, max_ctx, max_isa, mem_mode, gpu_mode, use_mtp, profile,
                                 moe_cache_mb, moe_cache_slots, moe_spec, moe_buffered, n_depth, mean_std);
     }

@@ -10,6 +10,7 @@
 #include "jit_x86/cpu_probe.hpp"
 #include "jit_x86/jit_arena.hpp"
 #include "jit_x86/jit_kernels.hpp"
+#include "jit_x86/kv_quant.hpp"
 #include "memory_gov/memory_gov.hpp"
 #include "tokenizer/tokenizer.hpp"
 #include "win32_io/io_engine.hpp"
@@ -74,6 +75,7 @@ struct Inkling2RunConfig {
     bool         moe_buffered_io = true;    // expert misses through the OS file cache (--moe-unbuffered to disable)
     std::wstring packed_override;
     vk::GpuMode  gpu_mode = vk::GpuMode::Auto;
+    KvCacheType  kv_cache_type = KvCacheType::BF16; // BF16 = the default F16 cache; q8_0 / q4_0 shrink it
 };
 
 struct Inkling2LoadStats {
@@ -189,8 +191,10 @@ private:
     };
 
     struct KvSlotState {
-        uint16_t* k = nullptr;
+        uint16_t* k = nullptr;  // F16 cache: [cap][kv_dim]
         uint16_t* v = nullptr;
+        uint8_t*  kq = nullptr; // q8_0 / q4_0 cache: [cap][n_head_kv] rows of kv_row_bytes(type, head_dim)
+        uint8_t*  vq = nullptr;
         uint32_t  cap = 0;      // max_context for full, n_swa for SWA
         uint32_t  write_pos = 0;
         uint32_t  valid_len = 0;
@@ -236,6 +240,9 @@ private:
     uint32_t full_kv_cap_ = 0;
     uint32_t swa_kv_cap_ = 0;
     std::vector<KvSlotState> kv_slots_;
+    KvCacheType kv_type_ = KvCacheType::BF16;
+    size_t kv_pos_bytes_ = 0; // bytes per cached position (K or V) of one layer
+    std::vector<uint8_t> batch_kq_, batch_vq_;
     std::vector<uint32_t> slot_seq_pos_; // not needed if ring uses logical pos0..pos0+valid_len
 
     MoEExpertCache moe_cache_;

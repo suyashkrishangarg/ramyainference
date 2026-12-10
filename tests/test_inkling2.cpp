@@ -5,6 +5,7 @@
 #include "models/inkling2.hpp"
 
 #include <cmath>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -274,9 +275,11 @@ bool test_synthetic_inkling2_loop() {
     std::vector<float> logits_1by1, logits_batch, logits_avx2;
     std::vector<int32_t> seq_gen, batch_gen, avx2_gen;
 
-    auto run_cfg = [&](IsaTier isa, uint32_t slots, bool spec, std::vector<float>& out_logits, std::vector<int32_t>& out_gen, bool seq_prompt) {
+    auto run_cfg = [&](IsaTier isa, uint32_t slots, bool spec, std::vector<float>& out_logits, std::vector<int32_t>& out_gen, bool seq_prompt,
+                       KvCacheType kvt = KvCacheType::BF16) {
         Inkling2Model m;
         Inkling2RunConfig rc;
+        rc.kv_cache_type = kvt;
         rc.max_context = 64;
         rc.threads = 4;
         rc.max_isa = isa;
@@ -320,6 +323,57 @@ bool test_synthetic_inkling2_loop() {
     CHECK(max_diff < 2e-3f && max_avx_diff < 1e-4f && seq_gen == batch_gen && seq_gen == avx2_gen,
           "inkling2_loop prefill vs 1-by-1 / AVX2 parity mismatch");
     std::printf("  PASS (inkling2_loop loopx3+SWA+Full+ShortConv+NVFP4+Q5K/Q8+MoECache == 1-by-1 & AVX2, max_diff=%.2e)\n", max_diff);
+
+    // Quantized KV cache: prefill reads the same quantized rows as token-by-token decoding, results stay close to
+    // the F16 cache, and a saved conversation restores (only with the same cache type).
+    for (KvCacheType kvt : {KvCacheType::Q8_0, KvCacheType::Q4_0}) {
+        std::vector<float> lq_seq, lq_batch;
+        std::vector<int32_t> gq_seq, gq_batch;
+        const std::wstring st_p = L"build/synth_inkling2_kvq.state";
+        CHECK(run_cfg(IsaTier::AVX_VNNI, 8, false, lq_seq, gq_seq, true, kvt), "quant seq run");
+        CHECK(run_cfg(IsaTier::AVX_VNNI, 8, false, lq_batch, gq_batch, false, kvt), "quant batch run");
+        float d_sb = 0.0f, d_f16 = 0.0f, mag = 0.0f;
+        for (size_t i = 0; i < V_UNPAD; ++i) {
+            d_sb = (std::max)(d_sb, std::fabs(lq_seq[i] - lq_batch[i]));
+            d_f16 = (std::max)(d_f16, std::fabs(lq_seq[i] - logits_1by1[i]));
+            mag = (std::max)(mag, std::fabs(logits_1by1[i]));
+        }
+        std::printf("  %s cache: prefill vs 1-by-1 max diff %.2e, vs F16 cache %.2e (logit scale %.2f)\n",
+                    kv_cache_type_name(kvt), d_sb, d_f16, mag);
+        CHECK(d_sb < 2e-3f && gq_seq == gq_batch, "quantized cache: prefill differs from 1-by-1 decoding");
+        // No closeness bound against the F16 cache here: this random synthetic model amplifies any rounding (storing
+        // only its keys at bf16 precision moves the logits as much as q8_0 does). Quality is checked on the real model.
+        {
+            Inkling2RunConfig rc;
+            rc.max_context = 64;
+            rc.threads = 4;
+            rc.kv_cache_type = kvt;
+            auto gen = [&](Inkling2Model& m, const std::vector<int32_t>& ids, size_t* reused) -> std::vector<int32_t> {
+                std::vector<int32_t> out;
+                auto r = m.generate(ids, 4, SamplerParams{}, [&](int32_t t) { out.push_back(t); });
+                if (!r) { std::fprintf(stderr, "[FAIL] generate: %s\n", r.error().message.c_str()); std::exit(1); }
+                if (reused) *reused = r->reused_prompt_tokens;
+                return out;
+            };
+            Inkling2Model a, b, c;
+            CHECK(static_cast<bool>(a.load(pack_p, rc)) && static_cast<bool>(b.load(pack_p, rc)) &&
+                  static_cast<bool>(c.load(pack_p, rc)), "load for save/restore");
+            std::vector<int32_t> turn2 = prompt;
+            for (int32_t t : gen(a, prompt, nullptr)) turn2.push_back(t);
+            turn2.push_back(7);
+            CHECK(static_cast<bool>(a.save_state(st_p)), "save quantized conversation");
+            CHECK(static_cast<bool>(b.load_state(st_p)), "restore quantized conversation");
+            size_t reused = 0;
+            const auto got = gen(b, turn2, &reused), want = gen(c, turn2, nullptr);
+            CHECK(reused > 0 && got == want, "the restored conversation continues differently");
+            Inkling2Model f;
+            rc.kv_cache_type = KvCacheType::BF16;
+            CHECK(static_cast<bool>(f.load(pack_p, rc)), "load f16");
+            CHECK(!f.load_state(st_p), "a quantized-cache state must not load into an F16 cache");
+        }
+        std::filesystem::remove(st_p);
+    }
+    std::printf("  PASS (q8_0 / q4_0 KV cache)\n");
     return true;
 }
 

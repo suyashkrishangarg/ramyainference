@@ -649,6 +649,8 @@ public:
         rc.threads = o.threads;
         rc.max_isa = o.max_isa;
         rc.gpu_mode = o.gpu_mode;
+        if (!parse_kv_cache_type(o.cache_type, rc.kv_cache_type))
+            return fail("--cache-type takes bf16, q8_0 or q4_0 (got '" + o.cache_type + "')");
         if (auto r = model_.load(o.model_path, rc); !r) return r.error();
         arch_ = arch;
         set_file_info(o.model_path, tmpl);
