@@ -299,7 +299,11 @@ struct LoopCli {
     bool mtp_prenorm = true;
     KvCacheType kv_type = KvCacheType::BF16;
     std::vector<LoraSpec> loras;
+    std::wstring prompt_cache;
+    uint64_t prompt_cache_mb = 8192;
     bool parse(const std::string& a, int& i, int argc, char** argv) {
+        if (a == "--prompt-cache" && i + 1 < argc) { prompt_cache = utf8_to_wide(argv[++i]); return true; }
+        if (a == "--prompt-cache-mb" && i + 1 < argc) { prompt_cache_mb = std::strtoull(argv[++i], nullptr, 10); return true; }
         if (a == "--lora" && i + 1 < argc) { loras.push_back(parse_lora_arg(argv[++i])); return true; }
         if (a == "--lora-scaled" && i + 2 < argc) {
             LoraSpec s = parse_lora_arg(argv[++i]);
@@ -329,6 +333,8 @@ struct LoopCli {
         rc.mtp_head_prenorm = mtp_prenorm;
         rc.kv_cache_type = kv_type;
         rc.loras = loras;
+        rc.prompt_cache_dir = prompt_cache;
+        rc.prompt_cache_mb = prompt_cache_mb;
     }
 };
 LoopCli g_loop_cli;
@@ -390,7 +396,7 @@ int cmd_run(int argc, char** argv) {
         else if ((a == "--draft" || a == "-md") && i + 1 < argc) draft_path = argv[++i];
     }
     if (model_path.empty()) {
-        std::fprintf(stderr, "Usage: ramyainfer run -m <model.packed|gguf> [-p prompt] [-n max_tok] [-t threads] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--gpu auto|cuda|vk|off] [--moe-cache-mb N] [--moe-spec] [--speculate] [--draft MODEL] [--no-mtp] [--temp T --top-k K --top-p P --min-p M --seed S] [--cache-type bf16|q8_0|q4_0] [--lora FILE[:scale]] [--profile]\n"
+        std::fprintf(stderr, "Usage: ramyainfer run -m <model.packed|gguf> [-p prompt] [-n max_tok] [-t threads] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--gpu auto|cuda|vk|off] [--moe-cache-mb N] [--moe-spec] [--speculate] [--draft MODEL] [--no-mtp] [--temp T --top-k K --top-p P --min-p M --seed S] [--cache-type bf16|q8_0|q4_0] [--lora FILE[:scale]] [--prompt-cache DIR] [--profile]\n"
                      "Structured output: --grammar GBNF | --grammar-file F | --json-schema JSON | --json-schema-file F\n"
                      "Repetition control:\n%s", kSamplingFlagsHelp);
         return 1;
@@ -492,6 +498,9 @@ int cmd_run(int argc, char** argv) {
         std::printf("\n");
         const auto& ls = model.load_stats();
         const auto& gs = *gr;
+        if (gs.disk_cached_tokens || gs.prompt_cache_saved)
+            std::fprintf(stderr, "[cache] prompt cache: %zu of %zu prompt tokens loaded from disk%s\n", gs.disk_cached_tokens,
+                         gs.prompt_tokens, gs.prompt_cache_saved ? ", prompt saved" : "");
         std::fprintf(stderr,
             "[stats] arch=%s mode=%s pin=%u/%u load=%.1f ms (io=%.1f ms, hot=%.1f MiB, map=%.1f MiB, ioring=%d, mtp=%d) | threads=%u | gpu=%s | spec=%s (%llu/%llu acc)\n"
             "[perf ] pp%zu=%.2f ms (%.2f t/s) | tg%zu=%.2f ms (%.2f t/s)\n",

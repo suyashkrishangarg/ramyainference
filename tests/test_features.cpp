@@ -896,6 +896,70 @@ void test_vision() {
     CHECK(a_green_after == a_green_fresh, "a different image with the same text reused the old image's cache");
     std::printf("    PASS\n");
 }
+void test_prompt_cache() {
+    const wchar_t* path = model_file(L"Qwen3.5-0.8B-Q8_0.packed");
+    if (!std::filesystem::exists(path)) {
+        std::printf("[12] SKIP: Qwen3.5-0.8B-Q8_0.packed not found\n");
+        return;
+    }
+    std::printf("[12] persistent prompt cache: resumes after a restart, same output, eviction, junk files...\n");
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "ri_test_prompt_cache";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    Qwen35RunConfig cfg;
+    cfg.max_context = 2048;
+    cfg.gpu_mode = vk::GpuMode::Off;
+    cfg.use_mtp = false;
+    std::string doc;
+    for (int i = 0; i < 40; ++i) doc += "Fact " + std::to_string(i) + ": the station number " + std::to_string(i * 7) + " opens at " + std::to_string(6 + i % 5) + " am.\n";
+    auto prompt = [&](const std::string& q, const Tokenizer& t) {
+        return t.encode("<|im_start|>system\nYou answer from these notes.\n" + doc + "<|im_end|>\n<|im_start|>user\n" + q +
+                        "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n", true);
+    };
+    // gen with a fresh model (a restart), with or without the cache folder
+    auto gen = [&](const std::string& q, bool cache, Qwen35GenStats* st, uint64_t cap_mb = 8192) {
+        Qwen35RunConfig c = cfg;
+        if (cache) { c.prompt_cache_dir = dir.wstring(); c.prompt_cache_min = 8; c.prompt_cache_mb = cap_mb; }
+        Qwen35Model m;
+        auto lr = m.load(path, c);
+        CHECK(lr.has_value(), "load");
+        std::vector<int32_t> out;
+        auto r = m.generate(prompt(q, m.tokenizer()), 24, false, SamplerParams{}, [&](int32_t t) { out.push_back(t); });
+        CHECK(r.has_value(), "generate");
+        if (st) *st = *r;
+        return out;
+    };
+    const std::string q1 = "When does station 21 open?", q2 = "Which station number is fact 9 about?";
+    const auto ref1 = gen(q1, false, nullptr), ref2 = gen(q2, false, nullptr);
+    Qwen35GenStats a{}, b{}, c{};
+    CHECK(gen(q1, true, &a) == ref1, "the first (saving) run changed the output");
+    CHECK(a.prompt_cache_saved && a.disk_cached_tokens == 0, "the prompt was not saved");
+    CHECK(gen(q2, true, &b) == ref2, "resuming from the cache changed the output (other question)");
+    CHECK(b.disk_cached_tokens > 0, "the shared system prompt was not loaded from disk");
+    CHECK(gen(q1, true, &c) == ref1, "resuming from the cache changed the output (same prompt)");
+    CHECK(c.disk_cached_tokens + 1 == c.prompt_tokens, "an identical prompt should load all but its last token");
+    std::printf("    other question: %zu of %zu tokens from disk; same prompt: %zu of %zu; outputs identical\n",
+                b.disk_cached_tokens, b.prompt_tokens, c.disk_cached_tokens, c.prompt_tokens);
+    // Junk and truncated files are skipped.
+    { std::ofstream(dir / "junk.ripc", std::ios::binary) << "not a cache file"; }
+    for (const auto& e : fs::directory_iterator(dir)) {
+        if (e.path().filename() == "junk.ripc") continue;
+        fs::copy_file(e.path(), dir / "trunc.ripc", ec);
+        fs::resize_file(dir / "trunc.ripc", 4096, ec);
+        break;
+    }
+    Qwen35GenStats d{};
+    CHECK(gen(q1, true, &d) == ref1, "a junk file in the cache folder changed the output");
+    // Size limit: with 1 MB allowed only the newest file stays.
+    Qwen35GenStats e{};
+    CHECK(gen("Name the first station.", true, &e, 1) == gen("Name the first station.", false, nullptr), "output with eviction");
+    size_t n_files = 0;
+    for (const auto& f : fs::directory_iterator(dir)) n_files += f.path().extension() == ".ripc";
+    CHECK(e.prompt_cache_saved && n_files == 1, "the size limit did not evict older files");
+    fs::remove_all(dir, ec);
+    std::printf("    PASS\n");
+}
 } // namespace
 
 int main() {
@@ -915,6 +979,7 @@ int main() {
     test_draft_model();
     test_vision();
     test_parallel_decode();
+    test_prompt_cache();
     std::printf("=== ALL FEATURE TESTS PASSED ===\n");
     return 0;
 }

@@ -3710,11 +3710,13 @@ void attn_prefill_avx2(ComputePool& pool, const float* q_all,
         std::vector<float> acc_o, chunk_o;
         std::vector<float> acc_m, acc_d, cm, cd;
         std::vector<float> scores;
+        std::vector<float> zq; // zero query for the padding heads of the 8-head path
     };
 
     pool.parallel_for_dynamic(total_work, 1, [&](uint64_t ib, uint64_t ie, uint32_t) {
-        const size_t max_heads = kBq * gqa;
+        const size_t max_heads = (std::max)(kBq * gqa, size_t(8));
         thread_local PrefillScratch sc;
+        if (sc.zq.size() < head_dim) sc.zq.assign(head_dim, 0.0f);
         if (sc.acc_o.size() < max_heads * head_dim) {
             sc.acc_o.resize(max_heads * head_dim);
             sc.chunk_o.resize(max_heads * head_dim);
@@ -3761,8 +3763,10 @@ void attn_prefill_avx2(ComputePool& pool, const float* q_all,
             std::fill_n(acc_o, active_heads * head_dim, 0.0f);
 
             // 8 query heads per block (gqa 2 -> 4 tokens, gqa 4 -> 2 tokens, gqa 8 -> 1 token): each K/V row is
-            // loaded once and reused across all 8 heads from registers.
-            const bool fast8 = (active_heads == 8);
+            // loaded once and reused across all 8 heads from registers. 5-7 heads (gqa 6, e.g. Nanbeige 48/8, or a
+            // short last block) are padded to 8 with zero queries whose results are never written out.
+            const bool fast8 = (active_heads >= 5 && active_heads <= 8);
+            for (size_t qi = active_heads; fast8 && qi < 8; ++qi) qp[qi] = sc.zq.data();
 
             for (size_t c = 0; c < n_chunks; ++c) {
                 const size_t t0 = c * kChunk;

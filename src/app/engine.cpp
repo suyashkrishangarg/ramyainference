@@ -111,6 +111,8 @@ public:
         if (!parse_kv_cache_type(o.cache_type, rc.kv_cache_type))
             return fail("--cache-type takes bf16, q8_0 or q4_0 (got '" + o.cache_type + "')");
         for (const std::string& l : o.loras) rc.loras.push_back(parse_lora_arg(l));
+        if (!o.prompt_cache.empty()) rc.prompt_cache_dir = std::filesystem::path(std::u8string(o.prompt_cache.begin(), o.prompt_cache.end())).wstring();
+        rc.prompt_cache_mb = o.prompt_cache_mb;
         if (auto r = model_.load(o.model_path, rc); !r) return r.error();
         speculate_ = o.speculate;
         stash_budget_ = static_cast<uint64_t>(o.cache_ram_mb) << 20;

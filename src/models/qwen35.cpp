@@ -2223,6 +2223,187 @@ Result<size_t> Qwen35Model::load_state(const std::wstring& path) {
     return deserialize_state(blob);
 }
 
+// ---- Persistent prompt cache -------------------------------------------------------------------------------
+// File: "RIPCACH1" | StateHeader | n_snap (u64) | snap positions (u64 each, ascending, < n) | tokens (i32 x n) |
+// K rows then V rows ([layer][head][n rows], as serialize_state) | final DeltaNet state (S, conv) |
+// one (S, conv) per snapshot. A prompt resumes from the longest saved prefix: any prefix for attention-only
+// models; for hybrids the whole saved sequence or a snapshot position (the DeltaNet state cannot be cut).
+namespace {
+constexpr char kPcMagic[8] = {'R', 'I', 'P', 'C', 'A', 'C', 'H', '1'};
+
+uint64_t pc_hash(const int32_t* t, size_t n) {
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < n; ++i) {
+        uint32_t v = static_cast<uint32_t>(t[i]);
+        for (int b = 0; b < 4; ++b) { h ^= (v >> (8 * b)) & 0xFF; h *= 1099511628211ull; }
+    }
+    return h;
+}
+} // namespace
+
+bool Qwen35Model::pc_usable(const std::vector<int32_t>& prompt) const {
+    if (run_cfg_.prompt_cache_dir.empty() || !loaded_ || cuda_active() || loop_ || !run_cfg_.loras.empty()) return false;
+    if (n_recr_layers_ > 0 && !recr_on_cpu()) return false;
+    if (prompt.size() < 2) return false;
+    for (int32_t t : prompt) if (t < 0) return false; // image positions
+    return true;
+}
+
+size_t Qwen35Model::pc_try_load(const std::vector<int32_t>& prompt, size_t mem_reuse) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path dir(run_cfg_.prompt_cache_dir);
+    if (!fs::is_directory(dir, ec)) return 0;
+    const uint64_t model_bytes = static_cast<uint64_t>(fs::file_size(packed_path_, ec));
+    const bool hybrid = n_recr_layers_ > 0;
+    const size_t recr_s = static_cast<size_t>(n_recr_layers_) * recr_s_layer_elems_;
+    const size_t recr_c = static_cast<size_t>(n_recr_layers_) * recr_conv_layer_elems_;
+    struct Best { size_t p = 0, n = 0, snap = SIZE_MAX, ns = 0; fs::path path; std::vector<int32_t> toks; } best;
+    for (const fs::directory_entry& e : fs::directory_iterator(dir, ec)) {
+        if (e.path().extension() != L".ripc") continue;
+        std::ifstream f(e.path(), std::ios::binary);
+        char mg[8]{};
+        StateHeader h{};
+        uint64_t ns = 0;
+        if (!f.read(mg, 8) || std::memcmp(mg, kPcMagic, 8) != 0) continue;
+        if (!f.read(reinterpret_cast<char*>(&h), sizeof(h)) || std::memcmp(h.magic, kStateMagic, 7) != 0) continue;
+        if (h.magic[7] != state_magic_tail(kv_type_) || h.model_bytes != model_bytes || h.vocab != cfg_.vocab_size ||
+            h.n_embd != cfg_.n_embd || h.n_head_kv != cfg_.n_head_kv || h.head_dim != cfg_.head_dim ||
+            h.n_kv_layers != n_kv_layers_ || h.n_recr_layers != n_recr_layers_ || h.recr_s_elems != recr_s_layer_elems_ ||
+            h.recr_conv_elems != recr_conv_layer_elems_ || h.n_tokens == 0 || h.n_tokens >= run_cfg_.max_context)
+            continue;
+        if (!f.read(reinterpret_cast<char*>(&ns), 8) || ns > 4096) continue;
+        std::vector<uint64_t> sp(ns);
+        std::vector<int32_t> toks(h.n_tokens);
+        if (ns && !f.read(reinterpret_cast<char*>(sp.data()), ns * 8)) continue;
+        if (!f.read(reinterpret_cast<char*>(toks.data()), toks.size() * 4)) continue;
+        const size_t n = toks.size(), lim = (std::min)(n, prompt.size() - 1);
+        size_t common = 0;
+        while (common < lim && toks[common] == prompt[common]) ++common;
+        size_t p = 0, snap = SIZE_MAX;
+        if (!hybrid) p = common;
+        else if (common == n) p = n;
+        else
+            for (size_t i = 0; i < ns; ++i)
+                if (sp[i] <= common && sp[i] > p && sp[i] < n) { p = static_cast<size_t>(sp[i]); snap = i; }
+        if (p > best.p) { best.p = p; best.n = n; best.snap = snap; best.ns = ns; best.path = e.path(); best.toks = std::move(toks); }
+    }
+    if (best.p == 0 || best.p < mem_reuse + 16) return 0; // what is in memory already is as good
+
+    std::ifstream f(best.path, std::ios::binary);
+    if (!f) return 0;
+    reset_state();
+    state_tokens_valid_ = false;
+    const size_t n = best.n, pk = best.p, row = kv_row_bytes_, max_ctx = run_cfg_.max_context;
+    uint64_t off = 8 + sizeof(StateHeader) + 8 + best.ns * 8 + n * 4;
+    bool ok = true;
+    for (int kv = 0; kv < 2 && ok; ++kv) {
+        uint8_t* cache = kv == 0 ? k_cache_ : v_cache_;
+        if (!cache) continue;
+        const size_t heads = kv == 0 ? k_heads_store_ : cfg_.n_head_kv, lb = kv == 0 ? k_layer_bytes_ : kv_layer_bytes_;
+        for (size_t l = 0; l < n_kv_layers_ && ok; ++l)
+            for (size_t kh = 0; kh < heads && ok; ++kh) {
+                ok = static_cast<bool>(f.seekg(static_cast<std::streamoff>(off)) &&
+                                       f.read(reinterpret_cast<char*>(cache + l * lb + kh * max_ctx * row),
+                                              static_cast<std::streamsize>(pk * row)));
+                off += n * row;
+            }
+    }
+    if (ok && hybrid) {
+        if (best.snap != SIZE_MAX) off += (1 + best.snap) * (recr_s + recr_c) * sizeof(float);
+        ok = static_cast<bool>(f.seekg(static_cast<std::streamoff>(off)) &&
+                               f.read(reinterpret_cast<char*>(recr_s_curr_), static_cast<std::streamsize>(recr_s * sizeof(float))) &&
+                               f.read(reinterpret_cast<char*>(recr_conv_), static_cast<std::streamsize>(recr_c * sizeof(float))));
+    }
+    if (!ok) { reset_state(); return 0; }
+    state_tokens_.assign(best.toks.begin(), best.toks.begin() + static_cast<ptrdiff_t>(pk));
+    state_tokens_valid_ = true;
+    f.close();
+    fs::last_write_time(best.path, fs::file_time_type::clock::now(), ec); // recently used: evicted last
+    pc_loaded_ = pk;
+    return pk;
+}
+
+void Qwen35Model::pc_save(const std::vector<int32_t>& prompt) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path dir(run_cfg_.prompt_cache_dir);
+    fs::create_directories(dir, ec);
+    if (!state_tokens_valid_ || state_tokens_ != prompt) return;
+    const size_t n = prompt.size();
+    char name[40];
+    std::snprintf(name, sizeof(name), "%016llx.ripc", static_cast<unsigned long long>(pc_hash(prompt.data(), n)));
+    const fs::path path = dir / name;
+    if (fs::exists(path, ec)) { fs::last_write_time(path, fs::file_time_type::clock::now(), ec); return; }
+    const bool hybrid = n_recr_layers_ > 0;
+    std::vector<const PcSnap*> snaps;
+    if (hybrid)
+        for (const PcSnap& sn : pc_snaps_)
+            if (sn.pos > 0 && sn.pos < n && (snaps.empty() || sn.pos > snaps.back()->pos)) snaps.push_back(&sn);
+    StateHeader h{};
+    std::memcpy(h.magic, kStateMagic, sizeof(kStateMagic));
+    h.magic[7] = state_magic_tail(kv_type_);
+    h.model_bytes = static_cast<uint64_t>(fs::file_size(packed_path_, ec));
+    h.vocab = cfg_.vocab_size;
+    h.n_embd = cfg_.n_embd;
+    h.n_head_kv = cfg_.n_head_kv;
+    h.head_dim = cfg_.head_dim;
+    h.n_kv_layers = n_kv_layers_;
+    h.n_recr_layers = n_recr_layers_;
+    h.recr_s_elems = recr_s_layer_elems_;
+    h.recr_conv_elems = recr_conv_layer_elems_;
+    h.n_tokens = n;
+    const fs::path tmp = fs::path(path).concat(L".tmp");
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        if (!f) return;
+        auto put = [&](const void* p, size_t bytes) { f.write(static_cast<const char*>(p), static_cast<std::streamsize>(bytes)); };
+        put(kPcMagic, 8);
+        put(&h, sizeof(h));
+        const uint64_t ns = snaps.size();
+        put(&ns, 8);
+        for (const PcSnap* sn : snaps) { const uint64_t q = sn->pos; put(&q, 8); }
+        put(prompt.data(), n * sizeof(int32_t));
+        const size_t max_ctx = run_cfg_.max_context;
+        for (int kv = 0; kv < 2; ++kv) {
+            const uint8_t* cache = kv == 0 ? k_cache_ : v_cache_;
+            if (!cache) continue;
+            const size_t heads = kv == 0 ? k_heads_store_ : cfg_.n_head_kv, lb = kv == 0 ? k_layer_bytes_ : kv_layer_bytes_;
+            for (size_t l = 0; l < n_kv_layers_; ++l)
+                for (size_t kh = 0; kh < heads; ++kh) put(cache + l * lb + kh * max_ctx * kv_row_bytes_, n * kv_row_bytes_);
+        }
+        if (hybrid) {
+            put(recr_s_curr_, static_cast<size_t>(n_recr_layers_) * recr_s_layer_elems_ * sizeof(float));
+            put(recr_conv_, static_cast<size_t>(n_recr_layers_) * recr_conv_layer_elems_ * sizeof(float));
+            for (const PcSnap* sn : snaps) {
+                put(sn->s.data(), sn->s.size() * sizeof(float));
+                put(sn->conv.data(), sn->conv.size() * sizeof(float));
+            }
+        }
+        if (!f.flush()) { f.close(); fs::remove(tmp, ec); return; }
+    }
+    fs::rename(tmp, path, ec);
+    if (ec) { fs::remove(tmp, ec); return; }
+    pc_saved_ = true;
+    // Keep the folder under its size limit: remove the least recently used files (never the one just written).
+    struct F { fs::file_time_type t; uint64_t bytes; fs::path p; };
+    std::vector<F> files;
+    uint64_t total = 0;
+    for (const fs::directory_entry& e : fs::directory_iterator(dir, ec)) {
+        if (e.path().extension() != L".ripc") continue;
+        F x{e.last_write_time(ec), static_cast<uint64_t>(e.file_size(ec)), e.path()};
+        total += x.bytes;
+        files.push_back(std::move(x));
+    }
+    std::sort(files.begin(), files.end(), [](const F& a, const F& b) { return a.t < b.t; });
+    const uint64_t cap = run_cfg_.prompt_cache_mb << 20;
+    for (const F& x : files) {
+        if (total <= cap) break;
+        if (x.p == path) continue;
+        if (fs::remove(x.p, ec)) total -= x.bytes;
+    }
+}
+
 size_t Qwen35Model::reusable_prefix(const std::vector<int32_t>& cached, size_t ckpt_pos, bool hybrid,
                                     const std::vector<int32_t>& prompt) {
     if (prompt.empty()) return 0;
@@ -4670,6 +4851,11 @@ uint32_t Qwen35Model::pick_token(const float* lg, uint64_t pos) {
 Result<size_t> Qwen35Model::prefill_prompt(const std::vector<int32_t>& prompt_ids, bool use_mtp_spec,
                                            std::vector<float>* prompt_hs) {
     size_t reuse = 0;
+    pc_loaded_ = 0;
+    pc_saved_ = false;
+    pc_snaps_.clear();
+    const bool pc_on = !use_mtp_spec && pc_usable(prompt_ids);
+    if (pc_on) pc_try_load(prompt_ids, reusable_prefix(prompt_ids));
     if (state_tokens_valid_ && !use_mtp_spec) {
         size_t common = 0;
         const size_t lim = (std::min)(state_tokens_.size(), prompt_ids.size() - 1);
@@ -4701,6 +4887,25 @@ Result<size_t> Qwen35Model::prefill_prompt(const std::vector<int32_t>& prompt_id
         for (size_t i = prompt_ids.size(); i-- > reuse + 1;)
             if (prompt_ids[i] == tokenizer_.im_start_id()) { ckpt_at = i; break; }
     }
+    // Prompt cache: DeltaNet snapshots at the new message starts (the last few) and one token before the end,
+    // the positions where a later prompt that shares this one's beginning can resume.
+    std::vector<size_t> cuts;
+    const bool pc_save_this = pc_on && prompt_ids.size() - reuse >= run_cfg_.prompt_cache_min;
+    if (pc_save_this && n_recr_layers_ > 0) {
+        for (size_t i = reuse + 1; i + 1 < prompt_ids.size(); ++i)
+            if (prompt_ids[i] == tokenizer_.im_start_id()) cuts.push_back(i);
+        if (cuts.size() > 6) cuts.erase(cuts.begin(), cuts.end() - 6);
+        // After the last two paragraph breaks: a question asked after the same document resumes there.
+        for (size_t i = prompt_ids.size() - 1, found = 0; i-- > reuse + 1 && found < 2;) {
+            if (tokenizer_.decode_token(prompt_ids[i - 1]).find("\n\n") == std::string::npos) continue;
+            cuts.push_back(i);
+            ++found;
+        }
+        std::sort(cuts.begin(), cuts.end());
+        cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
+        if (prompt_ids.size() - 1 > reuse && (cuts.empty() || cuts.back() != prompt_ids.size() - 1))
+            cuts.push_back(prompt_ids.size() - 1);
+    }
     state_tokens_valid_ = true;
     state_tokens_.assign(prompt_ids.begin(), prompt_ids.end());
 
@@ -4711,6 +4916,7 @@ Result<size_t> Qwen35Model::prefill_prompt(const std::vector<int32_t>& prompt_id
     for (size_t c0 = reuse, n = 0; c0 < prompt_ids.size(); c0 += n) {
         n = (std::min)(chunk, prompt_ids.size() - c0);
         if (ckpt_at > c0 && ckpt_at < c0 + n) n = ckpt_at - c0; // end a chunk at the checkpoint
+        for (size_t cut : cuts) if (cut > c0 && cut < c0 + n) { n = cut - c0; break; }
         const bool last = (c0 + n == prompt_ids.size());
         if (auto r = eval_tokens(prompt_ids.data() + c0, n, static_cast<uint32_t>(c0), last,
                                  prompt_hs ? &chunk_hs : nullptr); !r) {
@@ -4723,7 +4929,17 @@ Result<size_t> Qwen35Model::prefill_prompt(const std::vector<int32_t>& prompt_id
             ckpt_conv_.assign(recr_conv_, recr_conv_ + static_cast<size_t>(n_recr_layers_) * recr_conv_layer_elems_);
             ckpt_pos_ = ckpt_at;
         }
+        if (std::find(cuts.begin(), cuts.end(), c0 + n) != cuts.end()) {
+            PcSnap sn;
+            sn.pos = c0 + n;
+            sn.s.assign(recr_s_curr_, recr_s_curr_ + static_cast<size_t>(n_recr_layers_) * recr_s_layer_elems_);
+            sn.conv.assign(recr_conv_, recr_conv_ + static_cast<size_t>(n_recr_layers_) * recr_conv_layer_elems_);
+            pc_snaps_.push_back(std::move(sn));
+        }
     }
+    if (pc_save_this) pc_save(prompt_ids);
+    pc_snaps_.clear();
+    pc_snaps_.shrink_to_fit();
     return reuse;
 }
 
@@ -5050,6 +5266,8 @@ Result<Qwen35GenStats> Qwen35Model::generate(const std::vector<int32_t>& prompt_
     auto reuse_r = prefill_prompt(prefill_ids, use_mtp_spec, use_mtp_spec ? &prompt_hs : nullptr);
     if (!reuse_r) return reuse_r.error();
     st.reused_prompt_tokens = *reuse_r;
+    st.disk_cached_tokens = pc_loaded_;
+    st.prompt_cache_saved = pc_saved_;
     st.prefill_ms = qpc_now_ms(qpf) - t0;
     st.ttft_ms = st.prefill_ms;
     if (st.prefill_ms > 0.0) st.prefill_tps = (prompt_ids.size() * 1000.0) / st.prefill_ms;

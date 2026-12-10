@@ -309,6 +309,30 @@ are rounded. Speed is about the same (Qwen3.5-4B Q4_K_M after 4,096 tokens: 11.6
 conversation (`/save`, `?action=save`) can only be loaded with the same setting. Qwen3.5-family models only (Inkling
 and other models keep their own format).
 
+### Instant answers about the same long text (`--prompt-cache`)
+
+Reading a long prompt (a document, a big system prompt, code) is the slow part: Qwen3.5-9B needs about a minute
+for 2,700 tokens on a laptop. `--prompt-cache <folder>` saves what the model worked out about each long prompt in
+that folder. The next time a prompt starts the same way, even after you close and reopen the program, it picks up
+from there and only reads what is new. Works in `run`, `chat`, `web` and `serve`.
+
+It helps when you ask several questions about the same document, or reuse the same long system prompt. The answer
+is exactly the same as without the cache. Measured on a laptop (Core i5-13420H, 16 GB), a 2,700-token document with a
+new question after it, time until the first word:
+
+| Model | Without | With `--prompt-cache` |
+| :--- | :--- | :--- |
+| Qwen3.5-9B Q4_K_M | 69.7 s | 1.0 s (70x) |
+| Nanbeige4.3-3B Q4_K_M | 120.6 s | 0.96 s (125x) |
+| Qwen4-35B-A3B (1,300 tokens; the model is bigger than RAM) | 80.3 s | 5.4 s (15x) |
+
+Asking the very same thing again: 9B 60.7 s → 0.49 s. Only prompts that cost at least 256 tokens of reading are saved.
+One saved prompt takes about 100–300 MB (Qwen3.5-9B at 2,700 tokens: 300 MB). The folder is kept under 8 GB by
+removing the least recently used files; change that with `--prompt-cache-mb`. For Qwen3.5 / Qwen3.6 / Qwen4 the
+cache can resume where a message starts, after a paragraph break near the end, or at the end, because their
+memory of the text can't be cut at any other point. Nanbeige can resume anywhere. Not used with pictures, LoRA,
+the looped adapter or a CUDA GPU holding the model.
+
 ### LoRA adapters
 
 A LoRA is a small add-on file (usually a few MB to a few hundred MB) that someone trained to give a model a new

@@ -129,6 +129,13 @@ struct Qwen35RunConfig {
     // e.g. the Looped Qwen3.8-27B authors' calibrated BF16 head (model-mtp.safetensors). Stored as Q8_0.
     std::wstring  mtp_head;
     bool          mtp_head_prenorm = true; // seed it with the pre-output-norm hidden state (the authors' convention)
+    // Persistent prompt cache (--prompt-cache DIR): prompts that cost at least prompt_cache_min tokens of prefill
+    // are saved there (KV + DeltaNet snapshots at each message start and one token before the end), and a later
+    // prompt sharing a long enough prefix with a saved one resumes from it instead of recomputing, also after a
+    // restart. Files beyond prompt_cache_mb are removed oldest first. Empty = off.
+    std::wstring  prompt_cache_dir;
+    uint32_t      prompt_cache_min = 256;
+    uint64_t      prompt_cache_mb = 8192;
 };
 
 struct Qwen35TensorRef {
@@ -223,6 +230,8 @@ struct Qwen35GenStats {
     uint64_t spec_suffix_drafted = 0;
     uint64_t spec_model_drafted = 0;   // drafts from the --draft model
     size_t   reused_prompt_tokens = 0; // prompt prefix served from the previous request's state
+    size_t   disk_cached_tokens = 0;   // of those, tokens loaded from the --prompt-cache folder
+    bool     prompt_cache_saved = false; // this prompt was written to the --prompt-cache folder
 };
 
 struct Qwen35LoadStats {
@@ -497,6 +506,14 @@ private:
     // Second snapshot, used when this model drafts for a bigger one: the state at the end of the last context.
     std::vector<float> spec_s_, spec_conv_;
     size_t spec_pos_ = 0;
+    // Persistent prompt cache (Qwen35RunConfig::prompt_cache_dir).
+    struct PcSnap { size_t pos; std::vector<float> s, conv; };
+    std::vector<PcSnap> pc_snaps_;   // DeltaNet snapshots taken during the current prefill
+    size_t pc_loaded_ = 0;           // tokens the last prefill_prompt loaded from disk
+    bool pc_saved_ = false;          // the last prefill_prompt wrote a cache file
+    bool pc_usable(const std::vector<int32_t>& prompt) const;
+    size_t pc_try_load(const std::vector<int32_t>& prompt, size_t mem_reuse);
+    void pc_save(const std::vector<int32_t>& prompt);
     std::vector<ImageSpan> images_;  // images in the current prompt (see set_images)
     struct SeqSlot {
         uint8_t* k = nullptr;
