@@ -402,6 +402,11 @@ Supported schema parts: `type` (object, array, string, integer, number, boolean,
 `$ref`, `minLength`/`maxLength`, `format` `date`/`time`/`date-time`/`uuid`. `pattern` and number ranges are ignored. For anything else write a GBNF grammar (`--grammar`). When thinking is on,
 the thinking is free text and the rule starts after it.
 
+JSON output works with the speed-ups from [Faster answers from big models](#faster-answers-from-big-models), and
+JSON gains more than prose because keys and punctuation repeat. The output is byte-for-byte the same as without them,
+also with `--temp` and penalties. Listing the 8 planets with a 5-field schema on Qwen3.5-9B Q4_K_M:
+7.5 tokens/s plain, 12.6 with `--speculate`, 16.1 with the 0.8B helper (2.15x). Qwen3.5-4B at `--temp 0.9`: 13.3 → 22.2.
+
 ### `bench` options
 
 | Flag | Default | Description |

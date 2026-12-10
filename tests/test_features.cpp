@@ -777,6 +777,40 @@ void test_draft_model() {
                     variant, got1.size(), got2.size(), static_cast<unsigned long long>(s1.spec_accepted + s2.spec_accepted),
                     static_cast<unsigned long long>(s1.spec_drafted + s2.spec_drafted), s2.reused_prompt_tokens);
     }
+    // Grammar-constrained output speculates too (draft model and suffix drafts) and stays identical.
+    auto conv = json_schema_to_gbnf(R"({"type":"object","properties":{"fruits":{"type":"array","items":{"type":"object",
+        "properties":{"name":{"type":"string"},"color":{"type":"string"},"sweet":{"type":"boolean"}},
+        "required":["name","color","sweet"]},"minItems":4,"maxItems":4}},"required":["fruits"]})");
+    CHECK(conv.has_value(), "convert");
+    auto g = parse_gbnf(*conv);
+    CHECK(g.has_value(), "parse");
+    const auto jids = m.tokenizer().encode("<|im_start|>user\nList four fruits as JSON.<|im_end|>\n"
+                                           "<|im_start|>assistant\n<think>\n\n</think>\n\n", true);
+    for (int variant = 0; variant < 2; ++variant) {
+        SamplerParams sp;
+        sp.grammar = *g;
+        if (variant == 1) { sp.temperature = 0.9f; sp.seed = 5; sp.repeat_penalty = 1.1f; }
+        auto run = [&](bool draft, bool spec, Qwen35GenStats* st) {
+            CHECK(m.set_draft_model(draft ? &d : nullptr).has_value(), "set_draft_model");
+            m.reset_state(); d.reset_state();
+            std::vector<int32_t> out;
+            auto r = m.generate(jids, 160, spec, sp, [&](int32_t t) { out.push_back(t); });
+            CHECK(r.has_value(), "generate");
+            if (st) *st = *r;
+            return out;
+        };
+        Qwen35GenStats sd{}, ss{};
+        const auto ref = run(false, false, nullptr);
+        const auto got_d = run(true, false, &sd);
+        const auto got_s = run(false, true, &ss);
+        CHECK(got_d == ref, "the draft model changed grammar-constrained output");
+        CHECK(got_s == ref, "suffix speculation changed grammar-constrained output");
+        CHECK(sd.spec_accepted > 0 && ss.spec_accepted > 0, "speculation was not used with a grammar");
+        std::printf("    grammar variant %d: identical (%zu tokens), draft accepted %llu, suffix accepted %llu\n", variant,
+                    ref.size(), static_cast<unsigned long long>(sd.spec_accepted),
+                    static_cast<unsigned long long>(ss.spec_accepted));
+    }
+    CHECK(m.set_draft_model(nullptr).has_value(), "set_draft_model");
     std::printf("    PASS\n");
 }
 

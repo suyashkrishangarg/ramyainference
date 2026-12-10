@@ -5002,7 +5002,8 @@ Result<Qwen35GenStats> Qwen35Model::generate(const std::vector<int32_t>& prompt_
     stop_requested_ = false;
     SamplerParams sp = sampling;
     prepare_sampling(sp);
-    if (sp.grammar) speculate = false; // the grammar state advances one sampled token at a time
+    // Grammars work with speculation: verify_draft_tokens samples its rows in order through the same Sampler
+    // and stops at the first mismatch, so the grammar state advances exactly as in token-by-token decoding.
     Sampler sampler(sp);
     active_sampler_ = sp.plain_greedy() ? nullptr : &sampler;
     struct ResetSampler { Sampler*& p; ~ResetSampler() { p = nullptr; } } reset_sampler{active_sampler_};
@@ -5040,7 +5041,7 @@ Result<Qwen35GenStats> Qwen35Model::generate(const std::vector<int32_t>& prompt_
     if (speculate) suffix.append_batch(prompt_ids.data(), prompt_ids.size());
 
     const bool use_mtp_spec = (speculate && cfg_.has_mtp && load_stats_.mtp_loaded && run_cfg_.mtp_draft_steps > 0);
-    const bool use_draft_model = draft_ && !use_mtp_spec && !sp.grammar && images_.empty() && cfg_.hc == 0;
+    const bool use_draft_model = draft_ && !use_mtp_spec && images_.empty() && cfg_.hc == 0;
     std::vector<float> prompt_hs;
     std::vector<int32_t> mtp_pending_toks;
     std::vector<float> mtp_pending_hs;
