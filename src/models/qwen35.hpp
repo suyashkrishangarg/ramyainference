@@ -295,6 +295,9 @@ public:
     // Reads `ids` into the current sequence (keeping what it can, like generate), without sampling; logits() then
     // holds the last position's logits. Returns the number of tokens kept from before.
     Result<size_t> prefill(const std::vector<int32_t>& ids);
+    // Embedding of `ids`: the final hidden states (after the output norm), averaged over the tokens (or the last
+    // token's), L2-normalized. Uses the current sequence, which is empty afterwards.
+    Result<std::vector<float>> embed(const std::vector<int32_t>& ids, bool last_token);
     // One token appended to the current sequence through the regular decode path; logits() then holds its logits.
     Result<void> decode_step(int32_t tok);
     // The sampler set-up generate() does (DRY breakers, grammar token tables, end-of-generation tokens).

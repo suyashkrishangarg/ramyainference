@@ -412,7 +412,7 @@ the thinking is free text and the rule starts after it.
 Options: `--host` (default `127.0.0.1`), `--port` (8080), `--ctx`, `-t`, `--gpu`, `--speculate`, `--draft` (as in
 `chat`; replies then report `draft_n` and `draft_n_accepted` in `timings`), `--cache-ram <MB>`, `--mmproj`,
 `--cache-type`, `--lora` (as in `chat`; a model switch keeps them, and fails with a message if the adapter does
-not fit the new model), `--parallel <N>` (`-np`; how many requests are generated at once, default 4, `1` = one
+not fit the new model), `--pooling mean|last` (how embeddings are made, see [Embeddings](#embeddings-for-search-and-similarity)), `--parallel <N>` (`-np`; how many requests are generated at once, default 4, `1` = one
 at a time; see below), `--alias <name>`,
 `--open` / `--no-open` (open the browser; `web` = `serve --open`), `--no-switch`, `--slot-save-path <folder>`
 (where saved conversations go, default `sessions`).
@@ -490,6 +490,7 @@ the previous one is loaded again and the request gets an error. `--no-switch` ke
 | `POST /v1/completions` | raw `prompt`, same sampling fields |
 | `POST /v1/messages`, `POST /v1/messages/count_tokens` | Anthropic's Messages API, see [Apps made for Claude or for OpenAI's Responses API](#apps-made-for-claude-or-for-openais-responses-api) |
 | `POST /v1/responses` | OpenAI's Responses API, same section |
+| `POST /v1/embeddings` (also `/embedding`) | text embeddings, see [Embeddings](#embeddings-for-search-and-similarity) |
 | JSON output (both endpoints above) | `response_format: {"type": "json_object"}` (any JSON object), `{"type": "json_object", "schema": {...}}` or `{"type": "json_schema", "json_schema": {"schema": {...}}}` (OpenAI), `json_schema` / `grammar` (llama-server) |
 | Repetition (both endpoints above) | `repeat_penalty`, `repeat_last_n`, `presence_penalty`, `frequency_penalty`, `dry_multiplier`, `dry_base`, `dry_allowed_length`, `dry_penalty_last_n`, `dry_sequence_breakers` |
 | Token probabilities (both endpoints above) | chat: `"logprobs": true, "top_logprobs": n`; completions: `"logprobs": n`; `n` ≤ 20 (`n_probs` also works). Returned in OpenAI's format: how sure the model was of each answer token (`logprob`, the log of its probability under the model, before penalties and temperature) and the `n` alternatives it considered. Thinking tokens are left out |
@@ -509,6 +510,25 @@ Up to `--parallel` replies are generated at once (see above); closing the connec
 default `127.0.0.1` unless you trust the network (`--host 0.0.0.0` exposes it to the whole network).
 
 Any OpenAI-compatible app can use it with base URL `http://127.0.0.1:8080/v1` and any API key.
+
+### Embeddings (for search and similarity)
+
+An embedding turns a text into a list of numbers; texts with similar meaning get similar lists. Apps use them to
+search documents ("RAG"), group texts or find duplicates. Ask for them like this:
+
+```powershell
+curl.exe http://127.0.0.1:8080/v1/embeddings -H "Content-Type: application/json" -d '{\"input\": [\"The cat sat on the mat.\", \"A kitten rests on a rug.\"]}'
+```
+
+- `input` can be one text, a list of texts, or token ids. `"encoding_format": "base64"` sends the numbers packed
+  (smaller), as OpenAI's libraries ask for by default.
+- Each embedding is the model's final hidden state averaged over the text's tokens and scaled to length 1, the
+  same as `llama-server --embeddings --pooling mean` (checked: cosine similarity 0.9999 with llama.cpp's on
+  Qwen3.5-0.8B). For embedding models trained to use the last token (such as Qwen3-Embedding), start the server
+  with `--pooling last`.
+- Embeddings never disturb the conversations being answered: they use their own memory, so a chat's next message
+  still continues from its cache.
+- Ollama apps: `POST /api/embed` and `/api/embeddings` work too.
 
 ### Letting the model call your functions
 
@@ -549,9 +569,10 @@ JavaScript libraries, ...) work unchanged. Start it on Ollama's port:
 | :--- | :--- |
 | `POST /api/chat` | `messages` (with `images`), `stream` (default true, one JSON object per line), `think` (`true`/`false` or `"low"`/`"medium"`/`"high"`), `format` (`"json"` or a JSON schema), `options` (`temperature`, `top_p`, `top_k`, `min_p`, `seed`, `num_predict`, `stop`, `repeat_penalty`, `repeat_last_n`, `presence_penalty`, `frequency_penalty`), `logprobs` + `top_logprobs`, `tools` (calls come back in `message.tool_calls`; send results as `{"role": "tool", "tool_name": ..., "content": ...}`) |
 | `POST /api/generate` | `prompt`, `system`, `raw`, plus the fields above; the reply is in `response`, thinking in `thinking` |
+| `POST /api/embed`, `POST /api/embeddings` | embeddings: `input` (text or list) returns `embeddings`; the older `prompt` form returns `embedding` |
 | `GET /api/tags`, `GET /api/ps`, `POST /api/show`, `GET /api/version` | the models in `models` (`tags`), the loaded one (`ps`), its template and context length (`show`) |
 
-The `model` field picks the model, as described above for `/v1/models`. `/api/pull`, `/api/embed` and the other model-management
+The `model` field picks the model, as described above for `/v1/models`. `/api/pull` and the other model-management
 endpoints return 501 (use `ramyainfer pull` to download).
 
 ### Apps made for Claude or for OpenAI's Responses API

@@ -22,6 +22,7 @@ struct ServeOptions {
     std::string   mmproj = "auto";     // vision projector for image input: auto, off or a path
     std::string   cache_type = "bf16";   // KV cache precision: bf16, q8_0, q4_0
     std::vector<std::string> loras;      // LoRA adapters, "path" or "path:scale"
+    bool          pooling_last = false;  // embeddings: last token's state instead of the mean (--pooling last)
     int           parallel = -1;         // requests generated at once (-1 = auto: 4 where the model can)
     bool          open_browser = false;
     bool          allow_switch = true; // a request naming another model in the models folder loads it

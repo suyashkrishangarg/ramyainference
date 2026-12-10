@@ -106,6 +106,12 @@ public:
     virtual size_t parallel() const { return 0; }
     virtual bool pump() { return false; }
 
+    // Text embedding (OpenAI /v1/embeddings): the model's final hidden states averaged over the tokens, or the last
+    // token's (last_token), L2-normalized. Leaves the conversations being generated untouched.
+    virtual Result<std::vector<float>> embed(const std::vector<int32_t>& /*ids*/, bool /*last_token*/) {
+        return fail("embeddings are not supported for this model yet");
+    }
+
     // Image input. can_see_images(): a vision projector was found for this model. encode_image(): decode and
     // encode one image file (PNG/JPEG/...). place_images(): the prompt has one <|image_pad|> per image, in order;
     // returns the prompt with each expanded to the image's size, and the next generate() uses the images.

@@ -326,6 +326,7 @@ struct ServerState {
     std::mutex engine_mu;          // one generation at a time (unless the engine takes parallel requests)
     std::atomic<int> busy{0};      // requests in progress (for /slots and Stop; no model switch while > 0)
     int parallel = -1;             // --parallel
+    bool pooling_last = false;     // --pooling last
     std::atomic<bool> end_reasoning{false}; // "Skip reasoning": close the thinking and answer now
     // /v1/responses: the conversations of recent responses, for previous_response_id (the oldest are forgotten).
     std::mutex responses_mu;
@@ -1228,6 +1229,86 @@ void handle_generate(SOCKET s, ServerState& st, const JsonValue& body, bool chat
     handle_generate_on(s, st, body, chat, api, template_only, sw);
 }
 
+// Embeddings: OpenAI /v1/embeddings ("input": text, list of texts, token ids or lists of them; "encoding_format":
+// "float" or "base64"), llama-server /embedding ("content"), Ollama /api/embed ("input") and /api/embeddings
+// ("prompt"). Runs on the model thread.
+void handle_embeddings(SOCKET s, ServerState& st, const JsonValue& body, int kind /*0 OpenAI, 1 Ollama embed, 2 Ollama embeddings*/) {
+    auto err = [&](int code, const char* status, const std::string& msg) {
+        if (kind) send_ollama_error(s, code, status, msg);
+        else send_error(s, code, status, msg);
+    };
+    if (auto sw = ensure_model(st, get_str(body, "model")); !sw) { err(404, "Not Found", sw.error().message); return; }
+    std::shared_lock<std::shared_mutex> model_lock(st.model_mu);
+    std::lock_guard<std::mutex> lock(st.engine_mu);
+    if (!st.engine) { err(503, "Service Unavailable", "no model is loaded"); return; }
+    const Tokenizer& tok = st.engine->tokenizer();
+    const JsonValue* in = body.get(kind == 2 ? "prompt" : "input");
+    if (!in && kind == 0) in = body.get("content");
+    std::vector<std::vector<int32_t>> inputs;
+    std::string bad;
+    auto add = [&](const JsonValue& v) {
+        if (const std::string* t = v.as_string()) { inputs.push_back(tok.encode(*t, false)); return; }
+        if (const JsonArray* a = v.as_array()) { // token ids
+            std::vector<int32_t> ids;
+            for (const JsonValue& x : *a) {
+                auto i = x.as_int();
+                if (!i || *i < 0 || *i >= static_cast<int64_t>(tok.vocab_size())) { bad = "token ids must be numbers in the vocabulary"; return; }
+                ids.push_back(static_cast<int32_t>(*i));
+            }
+            inputs.push_back(std::move(ids));
+            return;
+        }
+        bad = "'input' must be a text, a list of texts, or token ids";
+    };
+    if (!in) bad = kind == 2 ? "'prompt' is required" : "'input' is required";
+    else if (const JsonArray* a = in->as_array(); a && !a->empty() && !(*a)[0].as_int()) for (const JsonValue& v : *a) add(v);
+    else add(*in);
+    if (bad.empty() && inputs.empty()) bad = "'input' is empty";
+    for (const auto& ids : inputs) if (bad.empty() && ids.empty()) bad = "an input is empty";
+    if (!bad.empty()) { err(400, "Bad Request", bad); return; }
+    const bool b64 = get_str(body, "encoding_format") == "base64";
+    size_t n_tok = 0;
+    std::string items;
+    for (size_t k = 0; k < inputs.size(); ++k) {
+        auto e = st.engine->embed(inputs[k], st.pooling_last);
+        if (!e) { err(400, "Bad Request", e.error().message); return; }
+        n_tok += inputs[k].size();
+        std::string vec;
+        if (b64 && kind == 0) {
+            static const char* A = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            const auto* p = reinterpret_cast<const uint8_t*>(e->data());
+            const size_t n = e->size() * sizeof(float);
+            vec = "\"";
+            for (size_t i = 0; i < n; i += 3) {
+                const uint32_t v = (uint32_t(p[i]) << 16) | (i + 1 < n ? uint32_t(p[i + 1]) << 8 : 0) | (i + 2 < n ? p[i + 2] : 0);
+                vec += A[(v >> 18) & 63];
+                vec += A[(v >> 12) & 63];
+                vec += i + 1 < n ? A[(v >> 6) & 63] : '=';
+                vec += i + 2 < n ? A[v & 63] : '=';
+            }
+            vec += "\"";
+        } else {
+            vec = "[";
+            char b[32];
+            for (size_t i = 0; i < e->size(); ++i) {
+                std::snprintf(b, sizeof(b), i ? ",%.7g" : "%.7g", static_cast<double>((*e)[i]));
+                vec += b;
+            }
+            vec += "]";
+        }
+        if (kind == 0) items += std::string(k ? "," : "") + "{\"object\":\"embedding\",\"index\":" + std::to_string(k) + ",\"embedding\":" + vec + "}";
+        else items += (k ? "," : "") + vec;
+    }
+    const std::string model = json_escape(st.model_id);
+    if (kind == 0)
+        send_response(s, 200, "OK", "{\"object\":\"list\",\"data\":[" + items + "],\"model\":\"" + model +
+                                    "\",\"usage\":{\"prompt_tokens\":" + std::to_string(n_tok) + ",\"total_tokens\":" + std::to_string(n_tok) + "}}");
+    else if (kind == 1)
+        send_response(s, 200, "OK", "{\"model\":\"" + model + "\",\"embeddings\":[" + items + "],\"prompt_eval_count\":" + std::to_string(n_tok) + "}");
+    else
+        send_response(s, 200, "OK", "{\"embedding\":" + items + "}");
+}
+
 // llama-server's slot persistence: POST /slots/0?action=save|restore|erase {"filename": "name.bin"}. Files live in
 // --slot-save-path; names with a path are refused. Runs on the model thread.
 void handle_slot_action(SOCKET s, ServerState& st, const std::string& action, const JsonValue& body) {
@@ -1489,6 +1570,16 @@ void handle_client(SOCKET s, ServerState& st) {
         auto jr = parse_json(req.body.empty() ? "{}" : req.body);
         if (!jr) send_error(s, 400, "Bad Request", "invalid JSON body");
         else st.model_thread.run([&] { handle_slot_action(s, st, action, *jr); });
+    } else if (req.method == "POST" && (path == "/v1/embeddings" || path == "/embeddings" || path == "/embedding" ||
+                                        path == "/api/embed" || path == "/api/embeddings")) {
+        const int kind = path == "/api/embed" ? 1 : path == "/api/embeddings" ? 2 : 0;
+        auto jr = parse_json(req.body);
+        if (!jr) {
+            if (kind) send_ollama_error(s, 400, "Bad Request", "invalid JSON body");
+            else send_error(s, 400, "Bad Request", "invalid JSON body");
+        } else {
+            st.model_thread.run([&] { handle_embeddings(s, st, *jr, kind); });
+        }
     } else if (req.method == "POST" && path == "/apply-template") {
         with_json(s, req, [&](const JsonValue& b) { handle_generate(s, st, b, true, Api::OpenAI, true); });
     } else if (req.method == "POST" && (path == "/api/chat" || path == "/api/generate")) {
@@ -1611,6 +1702,7 @@ int run_server(const ServeOptions& opt) {
     st.slot_save_path = opt.slot_save_path;
     st.model_id = opt.model_id;
     st.parallel = opt.parallel;
+    st.pooling_last = opt.pooling_last;
     st.model_thread.set_idle([&st] { return st.engine && st.engine->pump(); });
     setup_parallel(st);
     ChatEngine* engine = st.engine;
@@ -1682,6 +1774,11 @@ int cmd_serve(int argc, char** argv, bool web) {
         else if (a == "--lora") o.loras.push_back(next());
         else if (a == "--lora-scaled") { std::string f = next(); o.loras.push_back(f + "=" + next()); }
         else if (a == "--parallel" || a == "-np") o.parallel = std::atoi(next());
+        else if (a == "--pooling") {
+            const std::string v = next();
+            if (v != "mean" && v != "last") { std::fprintf(stderr, "--pooling takes mean or last\n"); return 1; }
+            o.pooling_last = v == "last";
+        }
         else if (a == "--alias") o.model_id = next();
         else if (a == "--open") o.open_browser = true;
         else if (a == "--no-open") o.open_browser = false;
@@ -1689,7 +1786,7 @@ int cmd_serve(int argc, char** argv, bool web) {
         else if (a == "--slot-save-path") o.slot_save_path = next();
         else if (a == "-h" || a == "--help") {
             std::printf("ramyainfer %s [-m model] [--host 127.0.0.1] [--port 8080] [--ctx 4096] [-t threads]\n"
-                        "               [--gpu auto|cuda|vk|off] [--speculate] [--draft auto|off|PATH] [--cache-ram MB] [--mmproj auto|off|FILE] [--cache-type bf16|q8_0|q4_0] [--lora FILE[:scale]] [--parallel N] [--alias name] [--%s] [--no-switch]\n"
+                        "               [--gpu auto|cuda|vk|off] [--speculate] [--draft auto|off|PATH] [--cache-ram MB] [--mmproj auto|off|FILE] [--cache-type bf16|q8_0|q4_0] [--lora FILE[:scale]] [--parallel N] [--pooling mean|last] [--alias name] [--%s] [--no-switch]\n"
                         "Without -m it uses the model in the 'models' folder (or asks which one).\n"
                         "A request naming another model in the 'models' folder (\"model\": \"Qwen3.5-2B-Q8_0\" or\n"
                         "\"qwen3.5-2b\") loads it in place of the current one; --no-switch keeps the first model.\n"

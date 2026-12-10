@@ -138,6 +138,11 @@ public:
 
     void reset_kv();
     void reset_timing();
+    // Saves / restores the conversation state (processed tokens, KV cache, short-convolution history) to a file;
+    // a restored state continues a prompt that starts with state_tokens() without recomputing it.
+    Result<size_t> save_state(const std::wstring& path) const;
+    Result<size_t> load_state(const std::wstring& path);
+    const std::vector<int32_t>& state_tokens() const { return state_tokens_; }
     void request_stop() { stop_requested_ = true; }
 
     Result<void> eval_tokens(const int32_t* tokens, size_t n_tokens, uint32_t pos0, bool compute_logits = true);
@@ -260,6 +265,7 @@ private:
     std::vector<Q8ActBatch> moe_in_acts_, moe_down_acts_;
 
     std::vector<int32_t> state_tokens_;
+    uint64_t model_bytes_ = 0; // model file size (identifies saved states)
     Sampler* active_sampler_ = nullptr;
     bool loaded_ = false;
     std::atomic<bool> stop_requested_{false}; // set from other threads (Ctrl+C, server stop)

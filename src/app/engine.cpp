@@ -295,6 +295,17 @@ public:
         return true;
     }
     size_t parallel() const override { return par_n_; }
+    Result<std::vector<float>> embed(const std::vector<int32_t>& ids, bool last_token) override {
+        if (model_.can_batch()) { // its own sequence (after the conversations' ones), so conversations are untouched
+            const size_t prev = model_.current_seq();
+            if (auto r = model_.select_seq((std::max)(par_n_, size_t(1))); !r) return r.error();
+            auto e = model_.embed(ids, last_token);
+            if (auto r = model_.select_seq(prev); !r) return r.error();
+            return e;
+        }
+        stash_live(); // keep the conversation in RAM; the next request picks it back up
+        return model_.embed(ids, last_token);
+    }
 
     // One round of the model thread's work: start waiting requests on free sequences, read one piece of one
     // prompt, then one token for every request that is generating (all in one batched pass).
@@ -649,6 +660,13 @@ public:
     uint32_t context() const override { return ctx_; }
     std::string description() const override { return desc_; }
     void request_stop() override { model_.request_stop(); }
+    Result<size_t> save_state(const std::wstring& path) const override { return model_.save_state(path); }
+    Result<std::vector<int32_t>> load_state(const std::wstring& path) override {
+        auto r = model_.load_state(path);
+        if (!r) return r.error();
+        return model_.state_tokens();
+    }
+    void clear_state() override { model_.reset_kv(); }
     Result<EngineResult> generate(const std::vector<int32_t>& ids, size_t max_new, const SamplerParams& sp,
                                   const std::function<void(int32_t)>& on_token) override {
         EngineResult er;

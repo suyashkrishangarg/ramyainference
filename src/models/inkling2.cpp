@@ -9,6 +9,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <numeric>
 #include <utility>
 
@@ -181,6 +183,89 @@ void Inkling2Model::reset_kv() {
     }
 }
 
+namespace {
+struct InkStateHeader {
+    char     magic[8];
+    uint64_t model_bytes;
+    uint32_t vocab, n_embd, n_layer_all, sconv_floats; // sconv_floats: per layer
+    uint64_t n_tokens;
+};
+} // namespace
+
+// File: header, tokens, then per layer: write_pos, valid_len, row size in elements, the valid K rows, the valid V
+// rows (ring order kept as stored), then every layer's short-convolution history.
+Result<size_t> Inkling2Model::save_state(const std::wstring& path) const {
+    if (!loaded_) return fail("model not loaded");
+    if (state_tokens_.empty()) return fail("there is no conversation to save yet");
+    InkStateHeader h{};
+    std::memcpy(h.magic, "RINKST01", 8);
+    h.model_bytes = model_bytes_;
+    h.vocab = static_cast<uint32_t>(cfg_.vocab_size);
+    h.n_embd = cfg_.n_embd;
+    h.n_layer_all = cfg_.n_layer_all;
+    h.sconv_floats = (cfg_.n_shortconv - 1) * sconv_channels_;
+    h.n_tokens = state_tokens_.size();
+    const std::filesystem::path tmp = std::filesystem::path(path).concat(L".tmp");
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        if (!f) return fail("cannot write " + tmp.string());
+        auto put = [&](const void* p, size_t n) { f.write(static_cast<const char*>(p), static_cast<std::streamsize>(n)); };
+        put(&h, sizeof(h));
+        put(state_tokens_.data(), state_tokens_.size() * sizeof(int32_t));
+        for (const KvSlotState& kv : kv_slots_) {
+            const uint64_t dim = kv.cap ? static_cast<uint64_t>(kv.v - kv.k) / kv.cap : 0;
+            const uint32_t meta[3] = {kv.write_pos, kv.valid_len, static_cast<uint32_t>(dim)};
+            put(meta, sizeof(meta));
+            put(kv.k, kv.valid_len * dim * sizeof(uint16_t));
+            put(kv.v, kv.valid_len * dim * sizeof(uint16_t));
+        }
+        for (float* c : conv_slots_) put(c, h.sconv_floats * sizeof(float));
+        if (!f.flush()) return fail("write failed: " + tmp.string());
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp, path, ec); // complete files only
+    if (ec) return fail("cannot rename " + tmp.string() + ": " + ec.message());
+    return state_tokens_.size();
+}
+
+Result<size_t> Inkling2Model::load_state(const std::wstring& path) {
+    if (!loaded_) return fail("model not loaded");
+    std::ifstream f(std::filesystem::path(path), std::ios::binary);
+    if (!f) return fail("cannot open " + std::filesystem::path(path).string());
+    auto get = [&](void* p, size_t n) { return static_cast<bool>(f.read(static_cast<char*>(p), static_cast<std::streamsize>(n))); };
+    InkStateHeader h{};
+    if (!get(&h, sizeof(h)) || std::memcmp(h.magic, "RINKST01", 8) != 0) return fail("not a saved Inkling conversation");
+    if (h.model_bytes != model_bytes_ || h.vocab != cfg_.vocab_size || h.n_embd != cfg_.n_embd ||
+        h.n_layer_all != cfg_.n_layer_all || h.sconv_floats != (cfg_.n_shortconv - 1) * sconv_channels_)
+        return fail("this conversation was saved with a different model");
+    if (h.n_tokens == 0 || h.n_tokens > run_cfg_.max_context)
+        return fail("the saved conversation (" + std::to_string(h.n_tokens) + " tokens) does not fit the context window");
+    reset_kv(); // a failed restore leaves an empty conversation, never a half-loaded one
+    std::vector<int32_t> toks(h.n_tokens);
+    bool ok = get(toks.data(), toks.size() * sizeof(int32_t));
+    for (KvSlotState& kv : kv_slots_) {
+        if (!ok) break;
+        uint32_t meta[3];
+        const uint64_t dim = kv.cap ? static_cast<uint64_t>(kv.v - kv.k) / kv.cap : 0;
+        ok = get(meta, sizeof(meta)) && meta[2] == dim && meta[1] <= kv.cap &&
+             meta[1] == (std::min)(kv.cap, static_cast<uint32_t>(h.n_tokens));
+        if (!ok) break;
+        ok = get(kv.k, meta[1] * dim * sizeof(uint16_t)) && get(kv.v, meta[1] * dim * sizeof(uint16_t));
+        kv.write_pos = meta[0];
+        kv.valid_len = meta[1];
+    }
+    for (float* c : conv_slots_) {
+        if (!ok) break;
+        ok = get(c, h.sconv_floats * sizeof(float));
+    }
+    if (!ok || f.peek() != std::char_traits<char>::eof()) {
+        reset_kv();
+        return fail("the saved conversation file is damaged or was saved with other settings");
+    }
+    state_tokens_ = std::move(toks);
+    return state_tokens_.size();
+}
+
 void Inkling2Model::reset_timing() {
     timing_ = Inkling2Timing{};
 }
@@ -194,6 +279,10 @@ Result<void> Inkling2Model::load(const std::wstring& model_path, const Inkling2R
     qpf_ = static_cast<uint64_t>(fq.QuadPart ? fq.QuadPart : 10000000ll);
     const double t_load0 = qpc_now_ms(qpf_);
 
+    {
+        std::error_code ec;
+        model_bytes_ = static_cast<uint64_t>(std::filesystem::file_size(std::filesystem::path(model_path), ec));
+    }
     if (auto r = gov_.init(); !r) return r.error();
     if (auto r = jit_arena_.init(); !r) return r.error();
     CpuFeatures cpu = probe_cpu_features();

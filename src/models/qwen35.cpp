@@ -3958,6 +3958,51 @@ Result<size_t> Qwen35Model::prefill(const std::vector<int32_t>& ids) {
     return prefill_prompt(cache_view(ids), false, nullptr);
 }
 
+Result<std::vector<float>> Qwen35Model::embed(const std::vector<int32_t>& ids, bool last_token) {
+    if (!loaded_) return fail("Model not loaded");
+    if (ids.empty()) return fail("nothing to embed (empty input)");
+    if (ids.size() > run_cfg_.max_context)
+        return fail("the input (" + std::to_string(ids.size()) + " tokens) is longer than the context (" +
+                    std::to_string(run_cfg_.max_context) + "; raise --ctx)");
+    if (cuda_active()) return fail("embeddings are not available while a CUDA GPU holds the model (use --gpu vk or off)");
+    reset_state();
+    images_.clear();
+    active_sampler_ = nullptr;
+    const size_t E = cfg_.n_embd;
+    const float* onw = reinterpret_cast<const float*>(output_norm_.ptr);
+    std::vector<double> acc(E, 0.0);
+    std::vector<float> h, hn, last(E);
+    const size_t chunk = (std::max)(size_t(1), static_cast<size_t>(run_cfg_.prefill_chunk));
+    for (size_t c0 = 0, n = 0; c0 < ids.size(); c0 += n) {
+        n = (std::min)(chunk, ids.size() - c0);
+        if (auto r = eval_tokens(ids.data() + c0, n, static_cast<uint32_t>(c0), false, &h); !r) {
+            reset_state();
+            return r.error();
+        }
+        const float* hp = h.data();
+        if (mtp_prenorm_) { // the capture holds pre-norm states on these models
+            hn.resize(n * E);
+            rmsnorm_batch_f32(pool_, h.data(), onw, hn.data(), n, E, cfg_.rms_eps);
+            hp = hn.data();
+        }
+        for (size_t t = 0; t < n; ++t)
+            for (size_t i = 0; i < E; ++i) acc[i] += hp[t * E + i];
+        std::memcpy(last.data(), hp + (n - 1) * E, E * sizeof(float));
+    }
+    reset_state();
+    std::vector<float> out(E);
+    double norm = 0.0;
+    for (size_t i = 0; i < E; ++i) {
+        out[i] = last_token ? last[i] : static_cast<float>(acc[i] / static_cast<double>(ids.size()));
+        norm += double(out[i]) * out[i];
+    }
+    if (norm > 0.0) {
+        const float s = static_cast<float>(1.0 / std::sqrt(norm));
+        for (float& v : out) v *= s;
+    }
+    return out;
+}
+
 Result<void> Qwen35Model::decode_step(int32_t tok) {
     if (!loaded_ || !state_tokens_valid_ || state_tokens_.empty()) return fail("no sequence to continue");
     const uint32_t pos = static_cast<uint32_t>(state_tokens_.size());
